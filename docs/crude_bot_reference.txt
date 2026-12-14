@@ -1,0 +1,1485 @@
+import os
+import datetime
+import numpy as np
+import random
+import signal
+import pandas as pd
+import time
+import schedule
+import logging
+import logging.handlers
+import sqlite3
+import socket
+import threading
+import queue
+import traceback
+import yfinance as yf
+import requests
+from scipy import stats
+from dotenv import load_dotenv
+from kiteconnect import KiteConnect, KiteTicker
+from concurrent.futures import ThreadPoolExecutor
+
+# ==========================================
+# 0. CONFIGURATION & GLOBALS
+# ==========================================
+log_handler = logging.handlers.RotatingFileHandler('nifty500_bot.log', maxBytes=15*1024*1024, backupCount=5)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(message)s', handlers=[log_handler, logging.StreamHandler()])
+
+try:
+    base_path = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    base_path = os.getcwd()
+
+ENV_PATH = os.path.join(base_path, "ENV.ENV")
+if os.path.exists(ENV_PATH):
+    load_dotenv(ENV_PATH)
+else:
+    load_dotenv(r"C:\Users\HOME\Desktop\lr mODEL\ENV.ENV")
+
+IS_LIVE = True
+DEFAULT_CAPITAL = 50000.00
+MAX_POSITIONS = 8
+SYSTEM_SHUTDOWN_SIGNAL = False
+SYSTEM_HALT = False
+INTERNET_ALIVE = True
+MARKET_OPEN_STATUS = False
+LAST_NIFTY_PRICE = 0.0
+NIFTY_PREV_CLOSE = 0.0
+LAST_NIFTY_CHANGE_TIME = datetime.datetime.now()
+ALLOW_TRADING_ZONE = False
+ALLOW_TRADING_ZONE_FO = False
+IS_STAGNANT = False
+SECTOR_PERFORMANCE = {}
+NIFTY_CHANGE_PCT = 0.0
+GLOBAL_STRESS_VAL = 0.0
+LATEST_STRESS_METRICS = {"val": 0.0, "components": {}} 
+VIX_BASELINE = {
+    "log_median": float(np.log(15.0)),
+    "log_std": 0.15,
+    "log_sma20": float(np.log(15.0)),
+    "last_updated": 0.0
+}
+FO_STOCKS = set() 
+FO_CSV_PATH = r"C:\Users\HOME\Desktop\lr mODEL\fo_mktlots.csv"
+INFO_MAP, NIFTY500_LIST, SYMBOL_SECTOR_MAP = {}, [], {}
+DB_NAME = os.path.join(base_path, "nifty500_LIVE_trading.db")
+DB_QUEUE = queue.Queue()
+KITE_LOCK = threading.Lock()
+HIST_RATE_LIMITER = threading.Semaphore(3)  # Kite allows ~3 historical reqs/sec
+DB_TIMEOUT = 30
+HISTORICAL_DATA_CACHE = {}  
+CACHE_LOCK = threading.Lock() 
+LOCKED_FOR_CORP_ACTION = set()
+PENDING_ACTION_LOCK = set()
+SLIPPAGE_BUFFER = 0.0007
+IN_PROGRESS_ORDERS = set()
+
+# Live WebSocket Globals
+LIVE_PRICE_MAP = {}
+LIVE_PEAK_MAP = {}
+STOCKS_SOLD_TODAY = set()
+KWS_INSTANCE = None
+SUBSCRIBED_TOKENS = set()
+FAILED_ORDER_COOLDOWN = {}
+LAST_DB_PEAK_SAVED = {}
+LAST_DB_PEAK_TIME = {}
+KITE_TRADES_CACHE = []
+KITE_TRADES_LOCK = threading.Lock()
+LAST_KITE_TRADES_FETCH = 0.0
+
+# In-Memory Fast State Management (Zero SQLite latency in hot-loops)
+POSITIONS_LOCK = threading.RLock()
+ACTIVE_POSITIONS = {}           # symbol -> {'qty', 'avg', 'c', 'strat', 'max_price', 'entry', 'orig_q', 'near_tp1'}
+PROFIT_TARGETS_HIT_CACHE = {}   # symbol -> set(target_nums)
+REALIZED_PNL_STATE = {
+    'daily': 0.0,
+    'total': 0.0,
+    'taxes': 0.0,
+    'date': ""
+}
+
+# --- MARKET BREADTH & A/D GLOBALS ---
+MARKET_BREADTH = {'adv': 0, 'dec': 0, 'unch': 0, 'ratio': 0.0, 'pct': 0.0, 'is_healthy': False}
+MIN_AD_RATIO_REQUIRED = 1.05       # Advances must be >= 5% higher than declines
+MIN_BREADTH_PCT_REQUIRED = 52.0    # At least 52% of active N500 stocks must be green
+
+MANUAL_HOLDING_MIN_PROFIT = 20.0
+PANIC_ENTRY_Z, MOM_ENTRY_Z_MIN, MOM_ENTRY_Z_MAX = -1.3, 0.05, 0.7
+STOP_LOSS_PCT, TRAILING_STOP_LOSS_PCT = 5.0, 4.0
+INTRADAY_TP_PCT, INTRADAY_SL_PCT = 1.5, 1.5
+MAX_POSITION_SIZE_PCT, MAX_STOCKS_PER_SECTOR = 12.0, 1
+MIN_QTY_FOR_STAGGERED_EXIT = 17   # Positions bought below 17 shares will exit 100% instead of 60%
+MIN_SHARES_FOR_ENTRY = 4
+
+PROFIT_TARGETS = {
+    'small':  {'targets': [{'profit_pct': 3.5, 'exit_qty_pct': 60}, {'profit_pct': 6.5, 'exit_qty_pct': 100}]},
+    'medium': {'targets': [{'profit_pct': 3.5, 'exit_qty_pct': 60}, {'profit_pct': 6.5, 'exit_qty_pct': 100}]},
+    'large':  {'targets': [{'profit_pct': 3.5, 'exit_qty_pct': 60}, {'profit_pct': 6.5, 'exit_qty_pct': 100}]}
+}
+
+def handle_exit(sig, frame):
+    global SYSTEM_SHUTDOWN_SIGNAL
+    print("\n[!] Shutdown Signal Received. Cleaning up threads and database...")
+    SYSTEM_SHUTDOWN_SIGNAL = True
+
+def get_ist():
+    utc_now = datetime.datetime.now(datetime.timezone.utc)
+    return utc_now + datetime.timedelta(hours=5, minutes=30)
+
+# ==========================================
+# 1. DATABASE & IN-MEMORY ENGINE
+# ==========================================
+def init_db():
+    global STOCKS_SOLD_TODAY, ACTIVE_POSITIONS, PROFIT_TARGETS_HIT_CACHE, REALIZED_PNL_STATE
+    conn = sqlite3.connect(DB_NAME, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;") 
+    conn.execute("CREATE TABLE IF NOT EXISTS trades (symbol TEXT, qty INTEGER, price REAL, time TEXT, cost REAL, strategy TEXT, order_id TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS position_metadata (symbol TEXT PRIMARY KEY, max_price REAL, entry_time TEXT, near_tp1_time TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS profit_targets_hit (symbol TEXT, target_num INTEGER, profit_pct REAL, time TEXT, qty_sold INTEGER, price REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, val TEXT)")
+    
+    # Indexes to permanently prevent full-table-scan bottlenecks
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_symbol_time ON trades(symbol, time);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_time ON trades(time);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_targets_symbol ON profit_targets_hit(symbol);")
+    conn.commit()
+
+    today_str = get_ist().strftime('%Y-%m-%d')
+    REALIZED_PNL_STATE['date'] = today_str
+
+    try:
+        cur = conn.cursor()
+        # 1. Populate stocks sold today
+        cur.execute("SELECT DISTINCT symbol FROM trades WHERE qty < 0 AND time >= ?", (f"{today_str} 00:00:00",))
+        STOCKS_SOLD_TODAY = {row[0] for row in cur.fetchall()}
+
+        # 2. Pre-load profit targets hit into RAM
+        cur.execute("SELECT symbol, target_num FROM profit_targets_hit")
+        for sym, t_num in cur.fetchall():
+            PROFIT_TARGETS_HIT_CACHE.setdefault(sym, set()).add(t_num)
+
+        # 3. Pre-load metadata (peaks)
+        cur.execute("SELECT symbol, max_price, near_tp1_time FROM position_metadata")
+        meta = {r[0]: {'max': r[1], 'near_tp1': r[2]} for r in cur.fetchall()}
+
+        # 4. Bootstrap active positions and lifetime/daily realized P&L into RAM once
+        cur.execute("SELECT symbol, qty, price, cost, strategy, time FROM trades ORDER BY time ASC")
+        temp = {}
+        daily_realized = 0.0
+        total_realized = 0.0
+        total_taxes = 0.0
+
+        for sym, qty, prc, tax, strat, t_time in cur.fetchall():
+            total_taxes += tax
+            if sym not in temp:
+                temp[sym] = {'qty': 0, 'c': 0.0, 'strat': strat.split(" ")[0], 'entry': t_time, 'orig_q': 0}
+            if qty > 0:
+                if temp[sym]['qty'] <= 0:
+                    temp[sym]['entry'] = t_time
+                    temp[sym]['strat'] = strat.split(" ")[0]
+                temp[sym]['qty'] += qty
+                temp[sym]['orig_q'] += qty
+                temp[sym]['c'] += (qty * prc)
+            else:
+                if temp[sym]['qty'] > 0:
+                    avg_buy = temp[sym]['c'] / temp[sym]['qty']
+                    pnl = (abs(qty) * prc) - (abs(qty) * avg_buy)
+                    total_realized += pnl
+                    if t_time.startswith(today_str):
+                        daily_realized += pnl
+                    temp[sym]['qty'] += qty
+                    temp[sym]['c'] -= (abs(qty) * avg_buy)
+                    if temp[sym]['qty'] <= 0:
+                        temp[sym]['orig_q'] = 0
+
+        with POSITIONS_LOCK:
+            ACTIVE_POSITIONS.clear()
+            for s, d in temp.items():
+                if d['qty'] > 0:
+                    m = meta.get(s, {})
+                    avg_calc = d['c'] / d['qty']
+                    max_p = m.get('max', avg_calc)
+                    ACTIVE_POSITIONS[s] = {
+                        'qty': int(d['qty']),
+                        'avg': avg_calc,
+                        'c': d['c'],
+                        'strat': d['strat'],
+                        'max_price': max_p,
+                        'entry': d['entry'],
+                        'orig_q': d['orig_q'],
+                        'near_tp1': m.get('near_tp1')
+                    }
+                    LIVE_PEAK_MAP[s] = max_p
+                    LAST_DB_PEAK_SAVED[s] = max_p
+
+            REALIZED_PNL_STATE['daily'] = daily_realized
+            REALIZED_PNL_STATE['total'] = total_realized
+            REALIZED_PNL_STATE['taxes'] = total_taxes
+
+        logging.info(f"Loaded {len(ACTIVE_POSITIONS)} active positions from DB into memory.")
+
+    except Exception as e:
+        logging.error(f"Error loading state on startup: {e}")
+        traceback.print_exc()
+
+    conn.close()
+    threading.Thread(target=db_worker, daemon=True).start()
+
+def db_worker():
+    conn = sqlite3.connect(DB_NAME, timeout=60)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    while True:
+        try:
+            task = DB_QUEUE.get(timeout=1)
+        except queue.Empty:
+            if SYSTEM_SHUTDOWN_SIGNAL:
+                break
+            continue
+
+        try:
+            conn.execute(task[0], task[1])
+            conn.commit()
+        except Exception as e:
+            logging.error(f"DB Worker Error: {type(e).__name__} | {str(e)}")
+            traceback.print_exc()
+        finally:
+            DB_QUEUE.task_done()
+    conn.close()
+
+def get_pnl_stats():
+    """Ultra-fast, zero SQLite latency snapshot directly from RAM."""
+    today_str = get_ist().strftime('%Y-%m-%d')
+    with POSITIONS_LOCK:
+        if REALIZED_PNL_STATE.get('date') != today_str:
+            REALIZED_PNL_STATE['daily'] = 0.0
+            REALIZED_PNL_STATE['date'] = today_str
+            
+        active = {s: d.copy() for s, d in ACTIVE_POSITIONS.items()}
+        daily = REALIZED_PNL_STATE['daily']
+        total = REALIZED_PNL_STATE['total']
+        taxes = REALIZED_PNL_STATE['taxes']
+    return active, daily, total, taxes
+
+def fetch_nifty500_symbols():
+    global NIFTY500_LIST, SYMBOL_SECTOR_MAP, FO_STOCKS
+    nifty500_file = os.path.join(base_path, "ind_nifty500list.csv")
+    EXTRA_STOCKS = ["AEQUS", "JIOFIN", "JNPR", "BANSALWIRE", "V2RETAIL", "LUMINO", "CAPACITE", "SPARC", "RPPL", "NSE"] 
+    try:
+        if os.path.exists(nifty500_file):
+            df_n500 = pd.read_csv(nifty500_file)
+            df_n500.columns = df_n500.columns.str.strip()
+            SYMBOL_SECTOR_MAP = pd.Series(df_n500.Industry.values, index=df_n500.Symbol).to_dict()
+            NIFTY500_LIST = df_n500['Symbol'].tolist()
+            for stock in EXTRA_STOCKS:
+                if stock not in NIFTY500_LIST:
+                    NIFTY500_LIST.append(stock)
+                    SYMBOL_SECTOR_MAP[stock] = "CUSTOM"
+            logging.info(f"Loaded {len(NIFTY500_LIST)} symbols.")
+        if os.path.exists(FO_CSV_PATH):
+            df_fo = pd.read_csv(FO_CSV_PATH)
+            df_fo.columns = df_fo.columns.str.strip().str.upper()
+            col_to_use = 'SYMBOL' if 'SYMBOL' in df_fo.columns else ('UNDERLYING' if 'UNDERLYING' in df_fo.columns else None)
+            if col_to_use:
+                FO_STOCKS = set(df_fo[col_to_use].dropna().str.strip().tolist())
+    except Exception as e:
+        logging.error(f"Error reading CSV files: {e}")
+
+def fetch_nse_corporate_actions():
+    url = "https://www.nseindia.com/api/corporates-corporateActions?index=equities"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-actions",
+    }
+
+    actions_list = []
+    try:
+        with requests.Session() as session:
+            session.get("https://www.nseindia.com", headers=headers, timeout=8)
+            session.get("https://www.nseindia.com/companies-listing/corporate-filings-actions", headers=headers, timeout=8)
+
+            response = session.get(url, headers=headers, timeout=10)
+            if response.status_code != 200:
+                logging.warning(f"NSE Corporate Actions API returned HTTP {response.status_code}")
+                return []
+
+            data = response.json()
+            if not isinstance(data, list):
+                logging.warning(f"Unexpected NSE Corporate Actions payload type: {type(data)}")
+                return []
+
+            today = get_ist().date()
+            cutoff_date = today + datetime.timedelta(days=3)
+
+            parsed_count = 0
+            for item in data:
+                raw_date = (item.get("exDate") or item.get("exDiff") or "").strip()
+                if not raw_date or raw_date == "-":
+                    continue
+
+                ex_date = None
+                for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+                    try:
+                        ex_date = datetime.datetime.strptime(raw_date, fmt).date()
+                        break
+                    except ValueError:
+                        continue
+
+                if ex_date is None:
+                    logging.debug(f"Unrecognized ex-date format '{raw_date}' for {item.get('symbol')}")
+                    continue
+
+                parsed_count += 1
+                if today <= ex_date <= cutoff_date:
+                    purpose = (item.get("subject") or item.get("purpose") or "").upper()
+                    sym = (item.get("symbol") or "").strip()
+                    if sym and any(k in purpose for k in ["SPLIT", "BONUS", "RIGHTS"]):
+                        actions_list.append(sym)
+
+            if data and parsed_count == 0:
+                logging.warning(f"NSE Corporate Actions returned {len(data)} rows, but 0 dates parsed. Sample keys: {list(data[0].keys())}")
+
+    except Exception as e:
+        logging.warning(f"Corporate Action scraper warning: {e}")
+
+    return sorted(set(actions_list))
+
+def update_sector_rankings_logic():
+    global SECTOR_PERFORMANCE, MARKET_BREADTH
+    try:
+        temp_sectors = {}
+        advances = 0
+        declines = 0
+        unchanged = 0
+
+        with CACHE_LOCK:
+            if not HISTORICAL_DATA_CACHE: 
+                return
+            cache_snapshot = list(HISTORICAL_DATA_CACHE.items())
+
+        for s, cache_data in cache_snapshot:
+            token = INFO_MAP.get(s, {}).get('token')
+            ltp = LIVE_PRICE_MAP.get(token, 0)
+            y_c = cache_data.get('last_close', 0)
+            
+            if ltp > 0 and y_c > 0:
+                change = (ltp / y_c - 1) * 100
+                if change > 0.05:
+                    advances += 1
+                elif change < -0.05:
+                    declines += 1
+                else:
+                    unchanged += 1
+                
+                sector = SYMBOL_SECTOR_MAP.get(s, "U")
+                temp_sectors.setdefault(sector, []).append(change)
+
+        total_active = advances + declines + unchanged
+        if total_active > 0:
+            ad_ratio = round(advances / max(declines, 1), 2)
+            breadth_pct = round((advances / total_active) * 100, 2)
+            is_healthy = bool(
+                advances > declines and 
+                ad_ratio >= MIN_AD_RATIO_REQUIRED and 
+                breadth_pct >= MIN_BREADTH_PCT_REQUIRED
+            )
+            MARKET_BREADTH = {
+                'adv': advances,
+                'dec': declines,
+                'unch': unchanged,
+                'ratio': ad_ratio,
+                'pct': breadth_pct,
+                'is_healthy': is_healthy
+            }
+
+        if temp_sectors:
+            SECTOR_PERFORMANCE = {sec: sum(vals)/len(vals) for sec, vals in temp_sectors.items() if vals}
+        
+    except Exception as e:
+        logging.error(f"Error in update_sector_rankings_logic: {e}")
+
+def update_corporate_calendar(force_midday=False):
+    global LOCKED_FOR_CORP_ACTION
+    logging.info("Running Corporate Action check...")
+    nse_action_symbols = fetch_nse_corporate_actions()
+
+    new_locks = set()
+    if nse_action_symbols:
+        held, _, _, _ = get_pnl_stats()
+        for sym in held.keys():
+            if sym in nse_action_symbols:
+                new_locks.add(sym)
+
+    LOCKED_FOR_CORP_ACTION = new_locks
+    if LOCKED_FOR_CORP_ACTION:
+        logging.warning(f"Locked for upcoming Corporate Action (SPLIT/BONUS/RIGHTS): {sorted(LOCKED_FOR_CORP_ACTION)}")
+
+# ==========================================
+# 2. WEBSOCKET & DATA ENGINE
+# ==========================================
+def on_ticks(ws, ticks):
+    for tick in ticks:
+        LIVE_PRICE_MAP[tick['instrument_token']] = tick['last_price']
+
+def on_connect(ws, response):
+    global SUBSCRIBED_TOKENS
+    logging.info("[TICKER] Connected! Subscribing to tokens...")
+    held_snapshot, _, _, _ = get_pnl_stats()
+    all_symbols = set(NIFTY500_LIST) | set(held_snapshot.keys()) | {"NIFTY 50", "INDIA VIX"}
+    tokens = list({INFO_MAP[s]['token'] for s in all_symbols if s in INFO_MAP})
+
+    SUBSCRIBED_TOKENS.update(tokens)
+    ws.subscribe(tokens)
+    ws.set_mode(ws.MODE_LTP, tokens)
+    logging.info(f"[TICKER] Subscribed to {len(tokens)} tokens in LTP mode.")
+
+def on_close(ws, code, reason):
+    logging.warning(f"[TICKER] Disconnected: ({code}) {reason}. Auto-reconnect active.")
+
+def start_ticker(api_key, access_token):
+    global KWS_INSTANCE
+    KWS_INSTANCE = KiteTicker(api_key, access_token)
+    KWS_INSTANCE.on_ticks = on_ticks
+    KWS_INSTANCE.on_connect = on_connect
+    KWS_INSTANCE.on_close = on_close
+    KWS_INSTANCE.connect(threaded=True)
+
+def ensure_token_subscribed(symbol):
+    global KWS_INSTANCE, SUBSCRIBED_TOKENS
+    token = INFO_MAP.get(symbol, {}).get('token')
+    if token and token not in SUBSCRIBED_TOKENS and KWS_INSTANCE and KWS_INSTANCE.is_connected():
+        try:
+            KWS_INSTANCE.subscribe([token])
+            KWS_INSTANCE.set_mode(KWS_INSTANCE.MODE_LTP, [token])
+            SUBSCRIBED_TOKENS.add(token)
+            logging.info(f"[TICKER] Dynamically subscribed holding: {symbol} (Token: {token})")
+        except Exception as e:
+            logging.error(f"[TICKER] Failed dynamic subscription for {symbol}: {e}")
+
+def fetch_kite_today_trades(force=False):
+    global KITE_TRADES_CACHE, LAST_KITE_TRADES_FETCH
+    if not IS_LIVE:
+        return []
+
+    now_ts = time.time()
+    with KITE_TRADES_LOCK:
+        if not force and KITE_TRADES_CACHE and (now_ts - LAST_KITE_TRADES_FETCH) < 30:
+            return [t.copy() for t in KITE_TRADES_CACHE]
+
+    try:
+        with KITE_LOCK:
+            raw_trades = kite.trades() or []
+
+        grouped = {}
+        for t in raw_trades:
+            oid = str(t.get('order_id') or t.get('trade_id') or '')
+            sym = t.get('tradingsymbol', '').strip()
+            qty = int(t.get('quantity') or 0)
+            prc = float(t.get('average_price') or 0.0)
+            txn = t.get('transaction_type', '').upper()
+            prod = t.get('product', 'CNC')
+            if not sym or qty <= 0:
+                continue
+
+            raw_ts = t.get('fill_timestamp') or t.get('exchange_timestamp') or t.get('order_timestamp')
+            if isinstance(raw_ts, datetime.datetime):
+                ts_str = raw_ts.strftime('%Y-%m-%dT%H:%M:%S')
+            else:
+                ts_str = str(raw_ts or get_ist().isoformat()).replace(' ', 'T')
+
+            signed_qty = qty if txn == 'BUY' else -qty
+            if oid not in grouped:
+                grouped[oid] = {
+                    'order_id': oid,
+                    'symbol': sym,
+                    'qty': signed_qty,
+                    'value': qty * prc,
+                    'abs_qty': qty,
+                    'time': ts_str,
+                    'product': prod
+                }
+            else:
+                grouped[oid]['qty'] += signed_qty
+                grouped[oid]['value'] += (qty * prc)
+                grouped[oid]['abs_qty'] += qty
+                if ts_str > grouped[oid]['time']:
+                    grouped[oid]['time'] = ts_str
+
+        cleaned = []
+        for oid, g in grouped.items():
+            avg_p = g['value'] / g['abs_qty'] if g['abs_qty'] > 0 else 0.0
+            cleaned.append({
+                'order_id': oid,
+                'symbol': g['symbol'],
+                'qty': g['qty'],
+                'price': round(avg_p, 2),
+                'time': g['time'],
+                'product': g['product']
+            })
+        cleaned.sort(key=lambda x: x['time'], reverse=True)
+
+        with KITE_TRADES_LOCK:
+            KITE_TRADES_CACHE = cleaned
+            LAST_KITE_TRADES_FETCH = time.time()
+        return [t.copy() for t in cleaned]
+
+    except Exception as e:
+        logging.warning(f"Error fetching Kite trades: {e}")
+        with KITE_TRADES_LOCK:
+            return [t.copy() for t in KITE_TRADES_CACHE]
+
+
+def sync_holdings_with_kite():
+    if not IS_LIVE:
+        return
+    try:
+        with KITE_LOCK:
+            holdings = kite.holdings()
+            positions_net = kite.positions().get('net', [])
+
+        kite_trades = fetch_kite_today_trades(force=True)
+
+        today_str = get_ist().strftime('%Y-%m-%d')
+        existing_oids = set()
+        try:
+            conn = sqlite3.connect(DB_NAME, timeout=10)
+            cur = conn.cursor()
+            cur.execute("SELECT order_id FROM trades WHERE time >= ?", (f"{today_str} 00:00:00",))
+            existing_oids = {str(r[0]) for r in cur.fetchall() if r[0]}
+            conn.close()
+        except Exception:
+            pass
+
+        today_sells_by_sym = {}
+        for kt in kite_trades:
+            if kt['qty'] < 0 and str(kt['order_id']) not in existing_oids:
+                today_sells_by_sym.setdefault(kt['symbol'], []).append(kt)
+
+        actual_zerodha_data = {}
+        for h in holdings:
+            q = int(h['quantity'] + h['t1_quantity'])
+            if q > 0:
+                actual_zerodha_data[h['tradingsymbol']] = {'qty': q, 'avg': float(h['average_price'])}
+
+        for p in positions_net:
+            q = int(p['quantity'])
+            if q > 0 and p['product'] == 'CNC':
+                actual_zerodha_data[p['tradingsymbol']] = {'qty': q, 'avg': float(p['average_price'])}
+
+        held_in_mem, _, _, _ = get_pnl_stats()
+        mem_symbols = set(held_in_mem.keys())
+        actual_symbols = set(actual_zerodha_data.keys())
+        ghosts = mem_symbols - actual_symbols
+
+        with POSITIONS_LOCK:
+            iso_now = get_ist().isoformat()
+
+            # 1. Reconcile positions closed on Zerodha WITHOUT deleting trade history
+            for g in ghosts:
+                pos = ACTIVE_POSITIONS.pop(g, None)
+                LIVE_PEAK_MAP.pop(g, None)
+                LAST_DB_PEAK_SAVED.pop(g, None)
+                LAST_DB_PEAK_TIME.pop(g, None)
+                DB_QUEUE.put(("DELETE FROM position_metadata WHERE symbol = ?", (g,)))
+
+                if pos and pos['qty'] > 0:
+                    if pos['strat'].startswith("SYNC"):
+                        DB_QUEUE.put(("INSERT INTO trades VALUES (?,?,?,?,?,?,?)",
+                                     (g, -pos['qty'], pos['avg'], iso_now, 0.0, "SYNC_CLOSED", "SYNC_EXIT")))
+                    else:
+                        sell_list = today_sells_by_sym.get(g, [])
+                        if sell_list:
+                            tot_q = sum(abs(x['qty']) for x in sell_list)
+                            exit_p = sum(abs(x['qty']) * x['price'] for x in sell_list) / tot_q
+                            exit_time = sell_list[0]['time']
+                            exit_oid = str(sell_list[0]['order_id'])
+                        else:
+                            token = INFO_MAP.get(g, {}).get('token')
+                            exit_p = float(LIVE_PRICE_MAP.get(token, pos['avg']))
+                            exit_time = iso_now
+                            exit_oid = "SYNC_EXIT"
+
+                        realized = (exit_p - pos['avg']) * pos['qty']
+                        REALIZED_PNL_STATE['total'] += realized
+                        if exit_time.startswith(today_str):
+                            REALIZED_PNL_STATE['daily'] += realized
+                        STOCKS_SOLD_TODAY.add(g)
+                        DB_QUEUE.put(("INSERT INTO trades VALUES (?,?,?,?,?,?,?)",
+                                     (g, -pos['qty'], exit_p, exit_time, 0.0, f"{pos['strat']} (KITE_SYNC_EXIT)", exit_oid)))
+
+            # 2. Reconcile open Zerodha holdings with local tracking
+            for sym, data in actual_zerodha_data.items():
+                ensure_token_subscribed(sym)
+
+                if sym not in held_in_mem:
+                    ACTIVE_POSITIONS[sym] = {
+                        'qty': data['qty'],
+                        'avg': data['avg'],
+                        'c': data['qty'] * data['avg'],
+                        'strat': 'SYNC',
+                        'max_price': data['avg'],
+                        'entry': iso_now,
+                        'orig_q': data['qty'],
+                        'near_tp1': None
+                    }
+                    LIVE_PEAK_MAP[sym] = data['avg']
+                    DB_QUEUE.put(("INSERT INTO trades VALUES (?,?,?,?,?,?,?)",
+                                 (sym, data['qty'], data['avg'], iso_now, 0.0, "SYNC", "HOLDING")))
+                    DB_QUEUE.put(("INSERT OR IGNORE INTO position_metadata (symbol, max_price, entry_time) VALUES (?,?,?)",
+                                 (sym, data['avg'], iso_now)))
+                else:
+                    mem_qty = held_in_mem[sym]['qty']
+                    if mem_qty != data['qty']:
+                        existing_strat = held_in_mem[sym]['strat']
+                        strat_to_keep = "SYNC" if existing_strat.startswith("SYNC") else existing_strat
+                        delta_qty = data['qty'] - mem_qty
+
+                        ACTIVE_POSITIONS[sym]['qty'] = data['qty']
+                        ACTIVE_POSITIONS[sym]['avg'] = data['avg']
+                        ACTIVE_POSITIONS[sym]['c'] = data['qty'] * data['avg']
+                        ACTIVE_POSITIONS[sym]['strat'] = strat_to_keep
+                        ACTIVE_POSITIONS[sym]['max_price'] = max(ACTIVE_POSITIONS[sym]['max_price'], data['avg'])
+
+                        if delta_qty != 0:
+                            adj_price = data['avg'] if strat_to_keep == "SYNC" else held_in_mem[sym]['avg']
+                            DB_QUEUE.put(("INSERT INTO trades VALUES (?,?,?,?,?,?,?)",
+                                         (sym, delta_qty, adj_price, iso_now, 0.0, strat_to_keep, "SYNC_QTY_ADJUST")))
+                        DB_QUEUE.put(("UPDATE position_metadata SET max_price = ? WHERE symbol = ?",
+                                     (ACTIVE_POSITIONS[sym]['max_price'], sym)))
+
+    except Exception as e:
+        logging.error(f"Sync Error: {e}")
+
+def fetch_historical(s, days=350):
+    try:
+        if s not in INFO_MAP: 
+            return None
+        to_date = get_ist().date()
+        from_date = (get_ist() - datetime.timedelta(days=days)).date()
+        
+        # Enforce rate limiter to prevent HTTP 429
+        with HIST_RATE_LIMITER:
+            time.sleep(0.34)
+            with KITE_LOCK: 
+                d = kite.historical_data(INFO_MAP[s]['token'], from_date, to_date, "day")
+        return pd.DataFrame(d).set_index('date') if d else None
+    except Exception: 
+        return None
+
+def fetch_and_cache(s):
+    try:
+        df = fetch_historical(s, days=350)
+        if df is None or df.empty:
+            return
+
+        # Drop today's incomplete candle ONLY if market has already created it
+        if df.index[-1].date() == get_ist().date():
+            df = df.iloc[:-1]
+
+        if len(df) >= 200:
+            y_hist = df['close'].values[-200:]
+            x_hist = np.arange(200)
+            slope, intercept, _, _, _ = stats.linregress(x_hist, y_hist)
+            residuals_std = np.std(y_hist - (slope * x_hist + intercept))
+            
+            y_close = df['close'].iloc[-1]             # Always true yesterday's close
+            prev_mid_band = (slope * 199) + intercept  # Yesterday's midline
+            mid_band = (slope * 200) + intercept       # Today's midline
+            
+            with CACHE_LOCK:
+                HISTORICAL_DATA_CACHE[s] = {
+                    'slope': slope, 
+                    'intercept': intercept, 
+                    'std': max(residuals_std, y_close * 0.002), 
+                    'avg_vol': df['volume'].iloc[-20:].mean(), 
+                    'last_close': y_close, 
+                    'prev_mid_band': prev_mid_band,
+                    'last_high': df['high'].iloc[-1], 
+                    'mid_band': mid_band
+                }
+    except Exception as e:
+        logging.error(f"Cache Error {s}: {e}")
+
+def populate_cache_on_start():
+    logging.info("Starting multi-threaded cache population...")
+    # 5 workers with the 3 req/sec rate limiter finishes ~500 symbols in ~45 seconds
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        executor.map(fetch_and_cache, NIFTY500_LIST)
+    logging.info(f"Cache population complete. Total symbols cached: {len(HISTORICAL_DATA_CACHE)}")
+
+def get_live_cash():
+    if not IS_LIVE: 
+        return DEFAULT_CAPITAL
+    try:
+        with KITE_LOCK: 
+            return float(kite.margins()['equity']['available']['live_balance'])
+    except Exception: 
+        return 0.0
+
+# ==========================================
+# 3. FAST ORDER EXECUTION & SCANNER
+# ==========================================
+def execute_trade_pro(symbol, side, price, strategy, reason, qty=None):
+    global PENDING_ACTION_LOCK, IN_PROGRESS_ORDERS
+    if symbol in IN_PROGRESS_ORDERS or symbol in PENDING_ACTION_LOCK: 
+        return False 
+    if not MARKET_OPEN_STATUS and side == "BUY": 
+        return False
+        
+    if qty is None:  
+        current_cash = get_live_cash()
+        target_allocation = DEFAULT_CAPITAL * (MAX_POSITION_SIZE_PCT / 100)
+        if strategy == "MOMENTUM" and GLOBAL_STRESS_VAL > 1.0: 
+            target_allocation *= 0.5
+        elif strategy.startswith("SNIPER") and GLOBAL_STRESS_VAL > 1.3: 
+            target_allocation *= 0.5
+        qty = int(min(current_cash, target_allocation) / price)
+        if side == "BUY" and (qty < MIN_SHARES_FOR_ENTRY or qty * price < 1000): 
+            return False 
+    
+    PENDING_ACTION_LOCK.add(symbol)
+    IN_PROGRESS_ORDERS.add(symbol) 
+    
+    try:
+        order_id = "SIMULATED"
+        filled_avg = 0.0
+        if IS_LIVE:
+            with KITE_LOCK:
+                sym_info = INFO_MAP.get(symbol, {})
+                tick = sym_info.get('tick', 0.05)
+                exch = sym_info.get('exchange', kite.EXCHANGE_NSE)
+                raw_price = price * 1.003 if side == "BUY" else price * 0.997
+                limit_price = round(round(raw_price / tick) * tick, 2)
+                order_id = kite.place_order(
+                    variety=kite.VARIETY_REGULAR,
+                    exchange=exch,
+                    tradingsymbol=symbol,
+                    transaction_type=kite.TRANSACTION_TYPE_BUY if side == "BUY" else kite.TRANSACTION_TYPE_SELL,
+                    quantity=int(qty),
+                    product=kite.PRODUCT_CNC,
+                    order_type=kite.ORDER_TYPE_LIMIT,
+                    price=limit_price
+                )
+                # Wait briefly (up to ~2s) for order confirmation & actual fill price
+                latest_hist = {}
+                order_status = ''
+                for _ in range(7):
+                    latest_hist = kite.order_history(order_id)[-1]
+                    order_status = latest_hist.get('status', '')
+                    if order_status in ('COMPLETE', 'REJECTED', 'CANCELLED'):
+                        break
+                    time.sleep(0.3)
+
+                if order_status in ('REJECTED', 'CANCELLED'):
+                    logging.warning(f"Order {order_status} for {symbol} ({side}): {latest_hist.get('status_message', '')}")
+                    return False
+
+                filled_qty = int(latest_hist.get('filled_quantity') or 0)
+                filled_avg = float(latest_hist.get('average_price') or 0.0)
+                if order_status == 'COMPLETE' and filled_qty > 0:
+                    qty = filled_qty
+
+        if IS_LIVE and filled_avg > 0:
+            final_p = filled_avg
+        else:
+            final_p = price * (1 + SLIPPAGE_BUFFER) if side == "BUY" else price * (1 - SLIPPAGE_BUFFER)
+        iso_time = get_ist().isoformat()
+        today_str = get_ist().strftime('%Y-%m-%d')
+        
+        # Immediate in-memory state update
+        with POSITIONS_LOCK:
+            if side == "BUY":
+                LIVE_PEAK_MAP[symbol] = max(LIVE_PEAK_MAP.get(symbol, 0.0), final_p)
+                LAST_DB_PEAK_SAVED[symbol] = LIVE_PEAK_MAP[symbol]
+                LAST_DB_PEAK_TIME[symbol] = time.time()
+                if symbol not in ACTIVE_POSITIONS:
+                    ACTIVE_POSITIONS[symbol] = {
+                        'qty': qty,
+                        'avg': final_p,
+                        'c': qty * final_p,
+                        'strat': strategy,
+                        'max_price': final_p,
+                        'entry': iso_time,
+                        'orig_q': qty,
+                        'near_tp1': None
+                    }
+                else:
+                    curr = ACTIVE_POSITIONS[symbol]
+                    new_qty = curr['qty'] + qty
+                    new_cost = curr['c'] + (qty * final_p)
+                    curr['qty'] = new_qty
+                    curr['c'] = new_cost
+                    curr['avg'] = new_cost / new_qty
+                    curr['orig_q'] += qty
+                    curr['max_price'] = max(curr['max_price'], final_p)
+                    
+                PROFIT_TARGETS_HIT_CACHE.pop(symbol, None)
+                DB_QUEUE.put(("INSERT OR REPLACE INTO position_metadata (symbol, max_price, entry_time) VALUES (?,?,?)", 
+                             (symbol, final_p, iso_time)))
+                DB_QUEUE.put(("DELETE FROM profit_targets_hit WHERE symbol = ?", (symbol,)))
+            
+            else: # SELL
+                if symbol in ACTIVE_POSITIONS:
+                    pos = ACTIVE_POSITIONS[symbol]
+                    avg_cost = pos['avg']
+                    realized = (final_p - avg_cost) * qty
+                    REALIZED_PNL_STATE['total'] += realized
+                    REALIZED_PNL_STATE['daily'] += realized  # Any exit executed today counts towards today's daily realized P&L
+                    
+                    pos['qty'] -= qty
+                    pos['c'] -= (qty * avg_cost)
+                    
+                    if pos['qty'] <= 0:
+                        ACTIVE_POSITIONS.pop(symbol, None)
+                        LIVE_PEAK_MAP.pop(symbol, None)
+                        LAST_DB_PEAK_SAVED.pop(symbol, None)
+                        LAST_DB_PEAK_TIME.pop(symbol, None)
+                        STOCKS_SOLD_TODAY.add(symbol)
+                        DB_QUEUE.put(("DELETE FROM position_metadata WHERE symbol = ?", (symbol,)))
+
+        # Async database persist
+        DB_QUEUE.put(("INSERT INTO trades VALUES (?,?,?,?,?,?,?)", 
+                     (symbol, qty if side=="BUY" else -qty, final_p, iso_time, 0.0, f"{strategy} ({reason})", str(order_id))))
+        return True
+
+    except Exception as e: 
+        logging.error(f"Trade Error {symbol}: {e}")
+        return False
+    finally:
+        PENDING_ACTION_LOCK.discard(symbol)
+        IN_PROGRESS_ORDERS.discard(symbol)
+
+def job_hybrid_scanner():
+    if not MARKET_OPEN_STATUS or SYSTEM_HALT or not ALLOW_TRADING_ZONE: 
+        return
+    ist = get_ist()
+    current_time_val = ist.hour * 100 + ist.minute
+    if current_time_val < 945: 
+        return
+    real_cash = get_live_cash()
+    if real_cash < 1000: 
+        return 
+    if NIFTY_CHANGE_PCT < -0.05: 
+        return
+    if not MARKET_BREADTH.get('is_healthy', False):
+        return
+
+    # In-memory fast position query
+    held, _, _, _ = get_pnl_stats()
+    bot_held = {s: d for s, d in held.items() if d['strat'] != 'SYNC'}
+    if len(bot_held) >= MAX_POSITIONS:
+        return
+
+    sec_counts = {SYMBOL_SECTOR_MAP.get(s, "U"): 0 for s in held}
+    for s in held: 
+        sec = SYMBOL_SECTOR_MAP.get(s, "U")
+        sec_counts[sec] = sec_counts.get(sec, 0) + 1
+    
+    # Pre-filter candidate universe to reduce 500+ iterations down to tradeable subset
+    candidates = [
+        s for s in NIFTY500_LIST 
+        if s not in held 
+        and s not in STOCKS_SOLD_TODAY 
+        and sec_counts.get(SYMBOL_SECTOR_MAP.get(s, "U"), 0) < MAX_STOCKS_PER_SECTOR
+        and s in INFO_MAP
+    ]
+    random.shuffle(candidates)
+    
+    for s in candidates:
+        try:
+            if len(bot_held) >= MAX_POSITIONS or real_cash < 1000: 
+                break
+            
+            token = INFO_MAP[s]['token']
+            ltp = LIVE_PRICE_MAP.get(token, 0)
+            if ltp < 10: 
+                continue 
+
+            sector = SYMBOL_SECTOR_MAP.get(s, "U")
+            sector_perf = SECTOR_PERFORMANCE.get(sector, 0)
+            if sector_perf < -0.5: 
+                continue 
+
+            with CACHE_LOCK: 
+                cached = HISTORICAL_DATA_CACHE.get(s)
+            if not cached or cached.get('std', 0) < 1e-6: 
+                continue
+            
+            z = (ltp - ((cached['slope'] * 200) + cached['intercept'])) / cached['std']
+            y_c = cached['last_close']
+            
+            # Crossover check: Yesterday was below/at midline, today is above
+            prev_mid = cached.get('prev_mid_band', cached['mid_band'])
+            is_crossover = (y_c <= prev_mid) and (ltp > cached['mid_band'])
+
+            strategy = None
+            if z <= -1.5 and ltp > y_c: 
+                strategy = ("SNIPER_PIVOT", "V_REVERSAL")
+            elif z <= -1.1: 
+                strategy = ("SNIPER", "PANIC")
+            elif GLOBAL_STRESS_VAL < 1.5 and is_crossover and (MOM_ENTRY_Z_MIN <= z <= MOM_ENTRY_Z_MAX): 
+                strategy = ("MOMENTUM", "LRC_BO")
+            else: 
+                continue
+
+            if execute_trade_pro(s, "BUY", ltp, strategy[0], strategy[1]):
+                real_cash -= (DEFAULT_CAPITAL * (MAX_POSITION_SIZE_PCT / 100))
+                held[s] = True
+                bot_held[s] = True
+                sec_counts[sector] = sec_counts.get(sector, 0) + 1
+        
+        except Exception as e: 
+            logging.error(f"Scanner Loop Item Error for {s}: {e}")
+
+# ==========================================
+# 4. ZERO-LATENCY EXIT MONITOR
+# ==========================================
+def job_monitor_exits():
+    global LAST_DB_PEAK_SAVED, LAST_DB_PEAK_TIME, FAILED_ORDER_COOLDOWN, LIVE_PEAK_MAP, STOCKS_SOLD_TODAY
+    
+    while not SYSTEM_SHUTDOWN_SIGNAL:
+        try:
+            held, _, _, _ = get_pnl_stats()
+            if held:
+                ist_now = get_ist()
+                today_str = ist_now.strftime('%Y-%m-%d')
+                curr_ts = time.time()
+    
+                for s, d in held.items():
+                    # 1. Skip anything synced from Zerodha or external
+                    if d['strat'].startswith("SYNC") or d['strat'] == "EXTERNAL":
+                        continue
+
+                    # 2. Only allow explicit BOT strategies to ever be evaluated for exits
+                    if not any(d['strat'].startswith(valid) for valid in ["SNIPER", "MOMENTUM"]):
+                        continue
+
+                    # 3. Explicit safety blacklist for cash-equivalents
+                    if s in ["LIQUIDCASE", "LIQUIDBEES", "GOLDBEES", "SILVERBEES"]:
+                        continue
+
+                    if s in LOCKED_FOR_CORP_ACTION: 
+                        continue
+                    
+                    # 15s cooldown on order failure
+                    if curr_ts - FAILED_ORDER_COOLDOWN.get(s, 0) < 15:
+                        continue
+                    
+                    token = INFO_MAP.get(s, {}).get('token')
+                    ltp = LIVE_PRICE_MAP.get(token)
+                    if not ltp or ltp <= 0: 
+                        continue 
+                    
+                    curr_pnl = (ltp / d['avg'] - 1) * 100
+                    
+                    # Peak tracking: Instant in RAM, flushed to DB on >=0.15% move OR every 15s
+                    if s not in LIVE_PEAK_MAP:
+                        LIVE_PEAK_MAP[s] = d['max_price']
+
+                    if ltp > LIVE_PEAK_MAP[s]:
+                        LIVE_PEAK_MAP[s] = ltp
+                        with POSITIONS_LOCK:
+                            if s in ACTIVE_POSITIONS:
+                                ACTIVE_POSITIONS[s]['max_price'] = max(ACTIVE_POSITIONS[s]['max_price'], ltp)
+
+                    peak_now = LIVE_PEAK_MAP[s]
+                    last_saved = LAST_DB_PEAK_SAVED.get(s, 0.0)
+                    if peak_now > last_saved:
+                        last_time = LAST_DB_PEAK_TIME.get(s, 0.0)
+                        if last_saved == 0.0 or (peak_now / last_saved - 1) >= 0.0015 or (curr_ts - last_time) >= 15:
+                            DB_QUEUE.put(("UPDATE position_metadata SET max_price=? WHERE symbol=?", (peak_now, s)))
+                            LAST_DB_PEAK_SAVED[s] = peak_now
+                            LAST_DB_PEAK_TIME[s] = curr_ts
+
+                    current_peak = max(d['max_price'], LIVE_PEAK_MAP.get(s, d['max_price']))
+                    already_hit = PROFIT_TARGETS_HIT_CACHE.get(s, set())
+
+                    is_today = d['entry'].startswith(today_str)
+
+                    # All Take-Profits (Intraday TP, TP1, TP2) active only during 09:15 - 15:29 IST
+                    if MARKET_OPEN_STATUS:
+                        # Intraday Quick Profit Target (1.5%)
+                        if is_today and curr_pnl >= INTRADAY_TP_PCT and 99 not in already_hit:
+                            logging.info(f"Intraday TP hit for {s}: {curr_pnl:.2f}%")
+                            success = execute_trade_pro(s, "SELL", ltp, d['strat'], "INTRADAY_TP", d['qty'])
+                            if success:
+                                PROFIT_TARGETS_HIT_CACHE.setdefault(s, set()).add(99)
+                                DB_QUEUE.put(("INSERT INTO profit_targets_hit VALUES (?,?,?,?,?,?)", 
+                                             (s, 99, INTRADAY_TP_PCT, get_ist().isoformat(), d['qty'], ltp)))
+                                continue
+                            else:
+                                FAILED_ORDER_COOLDOWN[s] = time.time()
+                                continue
+
+                        # Standard Take-Profit Logic (TP1 & TP2)
+                        buy_val = d['avg'] * d['orig_q']
+                        cat_k = 'small' if buy_val <= 5000 else ('medium' if buy_val <= 15000 else 'large')
+                        targets = PROFIT_TARGETS[cat_k]['targets']
+
+                        for i, target in enumerate(targets):
+                            target_id = i + 1
+                            if curr_pnl >= target['profit_pct'] and target_id not in already_hit:
+                                orig_bought = d.get('orig_q', d['qty'])
+                                if orig_bought < MIN_QTY_FOR_STAGGERED_EXIT or target_id == len(targets):
+                                    sell_qty = d['qty']
+                                else:
+                                    sell_qty = int(round(d['qty'] * 0.6))
+
+                                if sell_qty > 0:
+                                    success = execute_trade_pro(s, "SELL", ltp, d['strat'], f"TP{target_id}", sell_qty)
+                                    if success:
+                                        PROFIT_TARGETS_HIT_CACHE.setdefault(s, set()).add(target_id)
+                                        DB_QUEUE.put(("INSERT INTO profit_targets_hit VALUES (?,?,?,?,?,?)", 
+                                                     (s, target_id, target['profit_pct'], get_ist().isoformat(), sell_qty, ltp)))
+                                    else:
+                                        FAILED_ORDER_COOLDOWN[s] = time.time()
+                                    break
+    
+                    # Stop Loss (Intraday SL / SL / TSL)
+                    is_fo = s in FO_STOCKS
+                    can_trigger_sl = ALLOW_TRADING_ZONE_FO if is_fo else ALLOW_TRADING_ZONE
+                    if can_trigger_sl:
+                        hit_intraday_sl = is_today and (curr_pnl <= -INTRADAY_SL_PCT)
+                        hit_tsl = (ltp / current_peak - 1) * 100 <= -TRAILING_STOP_LOSS_PCT
+                        hit_sl = curr_pnl <= -STOP_LOSS_PCT
+                        
+                        if hit_intraday_sl or hit_tsl or hit_sl:
+                            reason = "INTRADAY_SL" if hit_intraday_sl else ("TSL" if hit_tsl else "SL")
+                            logging.info(f"{reason} hit for {s}: {curr_pnl:.2f}% (LTP: {ltp}, Avg: {d['avg']:.2f})")
+                            success = execute_trade_pro(s, "SELL", ltp, d['strat'], reason, d['qty'])
+                            if not success:
+                                FAILED_ORDER_COOLDOWN[s] = time.time()
+                                
+        except Exception as e: 
+            logging.error(f"Monitor Error: {e}")
+            
+        time.sleep(3)
+
+def get_today_trades():
+    try:
+        today_str = get_ist().strftime('%Y-%m-%d')
+        conn = sqlite3.connect(DB_NAME, timeout=10)
+        cursor = conn.cursor()
+        query = "SELECT time, symbol, qty, price, strategy, order_id FROM trades WHERE time >= ? ORDER BY time DESC"
+        cursor.execute(query, (f"{today_str} 00:00:00",))
+        db_rows = cursor.fetchall()
+        conn.close()
+
+        db_strat_by_oid = {}
+        for t_time, sym, qty, prc, strat, oid in db_rows:
+            oid_str = str(oid or '')
+            if oid_str in ("HOLDING", "SYNC_QTY_ADJUST", "SYNC_EXIT"):
+                continue
+            if oid_str and oid_str != "SIMULATED":
+                db_strat_by_oid[oid_str] = strat
+
+        if not IS_LIVE:
+            return [(r[0], r[1], r[2], r[3], r[4]) for r in db_rows][:20]
+
+        kite_trades = fetch_kite_today_trades()
+        combined = []
+        seen_oids = set()
+
+        for kt in kite_trades:
+            oid_str = str(kt['order_id'])
+            seen_oids.add(oid_str)
+            strat_label = db_strat_by_oid.get(oid_str, f"KITE ({kt['product']})")
+            combined.append((kt['time'], kt['symbol'], kt['qty'], kt['price'], strat_label))
+
+        for t_time, sym, qty, prc, strat, oid in db_rows:
+            oid_str = str(oid or '')
+            if oid_str in ("HOLDING", "SYNC_QTY_ADJUST", "SYNC_EXIT"):
+                continue
+            if oid_str not in seen_oids:
+                combined.append((t_time, sym, qty, prc, strat))
+
+        combined.sort(key=lambda x: x[0], reverse=True)
+        return combined[:20]
+
+    except Exception as e:
+        logging.error(f"Error fetching today's trades: {e}")
+        return []
+
+class Colors:
+    GREEN = "\033[92m"; RED = "\033[91m"; YELLOW = "\033[93m"; RESET = "\033[0m"
+
+# ==========================================
+# 5. DASHBOARD & METRICS
+# ==========================================
+def display_dashboard():
+    os.system('cls' if os.name == 'nt' else 'clear')
+    try:
+        held, daily_realized, total_realized, total_taxes = get_pnl_stats()
+        ist_now = get_ist()
+        bot_held = {s: d for s, d in held.items() if d['strat'] != 'SYNC'}
+        ext_held = {s: d for s, d in held.items() if d['strat'] == 'SYNC'}
+        available_cash = get_live_cash()
+        
+        current_val = 0.0
+        for sym_k, data_k in held.items():
+            t_info = INFO_MAP.get(sym_k, {}).get('token')
+            sym_ltp = LIVE_PRICE_MAP.get(t_info, data_k['avg'])
+            current_val += (sym_ltp * data_k['qty'])
+        cap = available_cash + current_val
+        
+        if not MARKET_OPEN_STATUS: 
+            zone_msg = "MARKET-CLOSED"
+        elif IS_STAGNANT: 
+            zone_msg = "DATA-STALE (TP ONLY)"
+        elif not ALLOW_TRADING_ZONE: 
+            zone_msg = "TP-ONLY (PRE-CLOSE/VOLATILITY)"
+        else: 
+            zone_msg = "FULL-TRADE-ZONE (BUY/SL/TP)"
+
+        stress_msg = 'HALTED' if SYSTEM_HALT else ('MOM PAUSED' if GLOBAL_STRESS_VAL >= 1.5 else 'NORMAL')
+        
+        print(f"--- {ist_now.strftime('%Y-%m-%d %H:%M:%S')} IST | MODE: LIVE | HALT: {SYSTEM_HALT} ---")
+        print(f"MARKET: {'OPEN' if MARKET_OPEN_STATUS else 'CLOSED'} | ZONE: {zone_msg} | STRESS: {float(GLOBAL_STRESS_VAL):.2f} [{stress_msg}]")
+        b_color = Colors.GREEN if MARKET_BREADTH['is_healthy'] else Colors.RED
+        b_status = "BULLISH (BUYS ALLOWED)" if MARKET_BREADTH['is_healthy'] else "WEAK / BEARISH (BUYS BLOCKED)"
+        print(f"N500 BREADTH: {b_color}ADV: {MARKET_BREADTH['adv']} | DEC: {MARKET_BREADTH['dec']} | RATIO: {MARKET_BREADTH['ratio']} ({MARKET_BREADTH['pct']}%) -> [{b_status}]{Colors.RESET}")
+        print(f"BOT SLOTS: {len(bot_held)}/{MAX_POSITIONS} | EQUITY: ₹{cap:,.2f} | CASH: ₹{available_cash:,.2f}")
+                
+        header = f"{'SYMBOL':<12} | {'QTY':<5} | {'AVG':<8} | {'LTP':<8} | {'PEAK':<8} | {'%DFP':<6} | {'TP1':<7} | {'TP2':<7} | {'SL/TSL':<7} | {'CAT':<4} | {'D':<2} | {'CHG%':<7} | {'NET P&L':<9} | {'STRAT'}"
+        sep = "-" * 130
+        
+        print(f"\n[ BOT MANAGED PORTFOLIO ]")
+        print(sep); print(header); print(sep)
+        
+        total_unrealized_bot = 0
+        for s, d in sorted(bot_held.items()):
+            token = INFO_MAP.get(s, {}).get('token')
+            ltp = float(LIVE_PRICE_MAP.get(token, d['avg']))
+            display_peak = max(d['max_price'], LIVE_PEAK_MAP.get(s, d['max_price']), ltp)
+            dfp, chg, pnl = (ltp/display_peak-1)*100, (ltp/d['avg']-1)*100, (ltp-d['avg'])*d['qty']
+            total_unrealized_bot += pnl
+            
+            buy_val_amt = d['avg'] * d['orig_q']
+            cat_k = 'small' if buy_val_amt <= 5000 else ('medium' if buy_val_amt <= 15000 else 'large')
+            targets = PROFIT_TARGETS[cat_k]['targets']
+            hits_set = PROFIT_TARGETS_HIT_CACHE.get(s, set())
+            
+            tp_d = [f"{d['avg']*(1+t['profit_pct']/100):>6.1f}{'*' if (i+1) in hits_set else ''}" for i, t in enumerate(targets)]
+            while len(tp_d) < 2: 
+                tp_d.append(f"{'N/A':>6}")
+
+            is_today_pos = d['entry'].startswith(ist_now.strftime('%Y-%m-%d'))
+            active_sl_pct = INTRADAY_SL_PCT if is_today_pos else STOP_LOSS_PCT
+            sl_val = d['avg'] * (1 - active_sl_pct / 100)
+            tsl_val = display_peak * (1 - TRAILING_STOP_LOSS_PCT / 100)
+            active_exit = max(sl_val, tsl_val)
+            if tsl_val > sl_val:
+                exit_type = "T"
+            else:
+                exit_type = "I" if is_today_pos else "S"
+            exit_display = f"{active_exit:>5.1f}{exit_type}"
+
+            cat_l = 'SML' if buy_val_amt <= 5000 else ('MED' if buy_val_amt <= 15000 else 'LRG')
+            days_held = (ist_now.date() - datetime.datetime.fromisoformat(d['entry']).date()).days
+            
+            color = Colors.GREEN if chg > 0 else (Colors.RED if chg < 0 else Colors.YELLOW)
+            print(f"{s:<12} | {d['qty']:<5} | {d['avg']:<8.2f} | {ltp:<8.2f} | {display_peak:<8.2f} | {dfp:>5.2f}% | {tp_d[0]:<7} | {tp_d[1]:<7} | {exit_display:<7} | {cat_l:<4} | {days_held:<2} | {color}{chg:>6.2f}%{Colors.RESET} | {color}{pnl:>9.2f}{Colors.RESET} | {d['strat']}")
+        print(sep)
+        print(f"TOTAL BOT UNREALIZED P&L: {Colors.GREEN if total_unrealized_bot>0 else Colors.RED}{total_unrealized_bot:,.2f}{Colors.RESET}")
+        print(f"TOTAL BOT REALIZED P&L (Today): {Colors.GREEN if daily_realized>0 else Colors.RED}{daily_realized:,.2f}{Colors.RESET}")
+        print(f"TOTAL BOT REALIZED P&L (Lifetime): {Colors.GREEN if total_realized>0 else Colors.RED}{total_realized:,.2f}{Colors.RESET}")
+        print(f"TOTAL TAXES: {Colors.YELLOW}{total_taxes:,.2f}{Colors.RESET}")
+
+        total_unrealized_ext = 0
+        if ext_held:
+            print(f"\n[ ZERODHA EXTERNAL HOLDINGS ]")
+            print(sep); print(header); print(sep)
+            for s, d in sorted(ext_held.items()):
+                token = INFO_MAP.get(s, {}).get('token')
+                ltp = float(LIVE_PRICE_MAP.get(token, d['avg']))
+                chg, pnl = (ltp/d['avg']-1)*100, (ltp-d['avg'])*d['qty']
+                total_unrealized_ext += pnl
+                color = Colors.GREEN if chg > 0 else (Colors.RED if chg < 0 else Colors.YELLOW)
+                print(f"{s:<12} | {d['qty']:<5} | {d['avg']:<8.2f} | {ltp:<8.2f} | {'N/A':<8} | {'N/A':>6} | {'N/A':<7} | {'N/A':<7} | {'N/A':<7} | SYNC | -- | {color}{chg:>6.2f}%{Colors.RESET} | {color}{pnl:>9.2f}{Colors.RESET} | EXTERNAL")
+            print(sep)
+            print(f"TOTAL EXTERNAL UNREALIZED P&L: {Colors.GREEN if total_unrealized_ext>0 else Colors.RED}{total_unrealized_ext:,.2f}{Colors.RESET}")
+
+        trades = get_today_trades()
+        if trades:
+            print(f"\n====== ACTUAL TRADES (TODAY) ======")
+            print(f"{'TIME':<10} | {'SYMBOL':<12} | {'ACT':<5} | {'QTY':<6} | {'PRICE':<9} | {'STRAT'}")
+            print("-" * 65)
+            for t_time, sym, qty, prc, strat in trades: 
+                print(f"[{t_time[11:19]}] {sym:<12} | {'BUY' if qty>0 else 'SELL':<5} | {abs(qty):<6} | {prc:<9.2f} | {strat}")
+        
+        if len(bot_held) >= MAX_POSITIONS:
+            print("\n====== SECTOR PERFORMANCE ======\nPAUSED (Bot slots are full: 8/8)")
+        elif SECTOR_PERFORMANCE:
+            print("\n====== SECTOR PERFORMANCE (Avg % Change) ======")
+            sorted_sectors = sorted(SECTOR_PERFORMANCE.items(), key=lambda x: x[1], reverse=True)
+            for sec, perf in sorted_sectors[:10]:
+                status = "BLOCKED" if perf < -0.5 else "OK"
+                print(f"{sec:<15} | {perf:>6.2f}% | {status}")
+        else:
+            print("\n====== SECTOR PERFORMANCE ======\nCalculating...")
+            
+    except Exception as e:
+        print(f"Dashboard Error: {e}")
+        traceback.print_exc()
+
+def refresh_vix_baseline():
+    global VIX_BASELINE
+    try:
+        df = fetch_historical("INDIA VIX", days=365)
+        if df is None or df.empty:
+            logging.warning("[MACRO] Empty historical data for INDIA VIX; keeping previous baseline.")
+            return False
+
+        # Drop today's incomplete candle if present
+        if df.index[-1].date() == get_ist().date():
+            df = df.iloc[:-1]
+
+        closes = df['close'].dropna().values
+        closes = closes[closes > 0]
+
+        if len(closes) >= 60:
+            log_c = np.log(closes)
+            log_median = float(np.median(log_c))
+            mad = float(np.median(np.abs(log_c - log_median)))
+            # Floor at 0.12 (~12% relative std) so ultra-calm markets don't over-trigger
+            robust_std = max(1.4826 * mad, 0.12)
+            log_sma20 = float(np.mean(log_c[-20:]))
+
+            VIX_BASELINE = {
+                "log_median": log_median,
+                "log_std": robust_std,
+                "log_sma20": log_sma20,
+                "last_updated": time.time()
+            }
+            logging.info(
+                f"[MACRO] VIX Baseline updated | 1Y Median: {np.exp(log_median):.2f}, "
+                f"20D Mean: {np.exp(log_sma20):.2f}, Log-Std: {robust_std:.3f}"
+            )
+            return True
+        else:
+            logging.warning(f"[MACRO] Insufficient INDIA VIX history ({len(closes)} rows); keeping previous baseline.")
+            return False
+
+    except Exception as e:
+        logging.warning(f"[MACRO] Failed to refresh VIX baseline: {e}")
+        return False
+
+def background_stress_worker():
+    global LATEST_STRESS_METRICS
+    tickers = {
+        "Brent Crude": "BZ=F", 
+        "Gold": "GC=F", 
+        "USDINR": "INR=X", 
+        "US10Y": "^TNX"
+    }
+    
+    z_m = dict(LATEST_STRESS_METRICS.get("components") or {n: 0.0 for n in tickers})
+    
+    while not SYSTEM_SHUTDOWN_SIGNAL:
+        # Refresh dynamic India VIX baseline on startup and every 4 hours
+        if time.time() - VIX_BASELINE["last_updated"] > 14400:
+            refresh_vix_baseline()
+
+        updated_any = False
+        next_z_m = z_m.copy()
+
+        for n, t in tickers.items():
+            try:
+                tick = yf.Ticker(t)
+                df = tick.history(period="1y", timeout=15)
+                
+                if df is not None and not df.empty and 'Close' in df:
+                    close_s = df['Close'].dropna()
+                    if len(close_s) > 30:
+                        last_val = float(close_s.iloc[-1])
+                        mean_val = float(close_s.mean())
+                        std_val = float(close_s.std())
+                        
+                        if std_val > 1e-6:
+                            z_score = (last_val - mean_val) / std_val
+                            if np.isfinite(z_score):
+                                next_z_m[n] = round(z_score, 2)
+                                updated_any = True
+                            else:
+                                logging.warning(f"[MACRO] Non-finite Z-score for {n} ({t}), preserving last known value: {next_z_m.get(n, 0.0)}")
+                    else:
+                        logging.warning(f"[MACRO] Insufficient valid data for {n} ({t}), preserving last known value: {next_z_m.get(n, 0.0)}")
+                else:
+                    logging.warning(f"[MACRO] Received empty data for {n} ({t}), preserving last known value: {next_z_m.get(n, 0.0)}")
+            except Exception as e:
+                logging.warning(f"[MACRO] Failed to fetch {n} ({t}): {e}. Preserving last known value: {next_z_m.get(n, 0.0)}")
+        
+        z_m = next_z_m
+        LATEST_STRESS_METRICS["components"] = z_m.copy()
+        if updated_any:
+            logging.info(f"[MACRO] Updated Global Stress Components: {z_m}")
+        
+        for _ in range(900):
+            if SYSTEM_SHUTDOWN_SIGNAL:
+                break
+            time.sleep(1)
+
+def job_update_metrics():
+    global GLOBAL_STRESS_VAL, SYSTEM_HALT, MARKET_OPEN_STATUS, LAST_NIFTY_PRICE, \
+           LAST_NIFTY_CHANGE_TIME, ALLOW_TRADING_ZONE, ALLOW_TRADING_ZONE_FO, IS_STAGNANT, NIFTY_CHANGE_PCT, NIFTY_PREV_CLOSE
+    
+    ist = get_ist()
+    current_time_val = ist.hour * 100 + ist.minute
+    
+    try:
+        nifty_token = INFO_MAP.get("NIFTY 50", {}).get('token')
+        vix_token = INFO_MAP.get("INDIA VIX", {}).get('token')
+        
+        nifty_ltp = LIVE_PRICE_MAP.get(nifty_token, 0.0)
+        vix_ltp = LIVE_PRICE_MAP.get(vix_token)
+        
+        if nifty_ltp <= 0.0 or NIFTY_PREV_CLOSE <= 0.0 or not vix_ltp or vix_ltp <= 0:
+            with KITE_LOCK:
+                quotes = kite.quote(["NSE:NIFTY 50", "NSE:INDIA VIX"])
+                
+                nifty_data = quotes.get("NSE:NIFTY 50", {})
+                nifty_prev = float(nifty_data.get("ohlc", {}).get("close", 0.0) or 0.0)
+                if nifty_prev > 0:
+                    NIFTY_PREV_CLOSE = nifty_prev
+                rest_nifty = float(nifty_data.get("last_price", 0.0) or 0.0)
+                nifty_ltp = rest_nifty if rest_nifty > 0 else NIFTY_PREV_CLOSE
+                
+                vix_data = quotes.get("NSE:INDIA VIX", {})
+                rest_vix = float(vix_data.get("last_price", 0.0) or 0.0)
+                vix_prev = float(vix_data.get("ohlc", {}).get("close", 0.0) or 0.0)
+                if rest_vix > 0:
+                    vix_ltp = rest_vix
+                elif vix_prev > 0:
+                    vix_ltp = vix_prev  # Use yesterday's closing VIX before 9:15 AM
+
+        if NIFTY_PREV_CLOSE > 0:
+            NIFTY_CHANGE_PCT = ((nifty_ltp / NIFTY_PREV_CLOSE) - 1) * 100
+
+        if nifty_ltp != 0 and nifty_ltp != LAST_NIFTY_PRICE:
+            LAST_NIFTY_PRICE = nifty_ltp
+            LAST_NIFTY_CHANGE_TIME = datetime.datetime.now()
+        
+        seconds_since_move = (datetime.datetime.now() - LAST_NIFTY_CHANGE_TIME).total_seconds()
+        IS_STAGNANT = seconds_since_move > 600
+        
+        MARKET_OPEN_STATUS = bool(915 <= current_time_val < 1529)
+        ALLOW_TRADING_ZONE = bool((925 <= current_time_val < 1520) and not IS_STAGNANT)
+        ALLOW_TRADING_ZONE_FO = bool((925 <= current_time_val < 1520) and not IS_STAGNANT)
+
+        # Dynamic Adaptive VIX Stress Score
+        if vix_ltp and vix_ltp > 0:
+            vb = VIX_BASELINE
+            log_vix = np.log(vix_ltp)
+            regime_z = (log_vix - vb["log_median"]) / vb["log_std"]
+            spike_z = (log_vix - vb["log_sma20"]) / 0.10  # +10% above 20D avg ≈ +1.0
+            vix_stress = (0.6 * regime_z) + (0.4 * spike_z)
+
+            # Safety cap when India VIX is objectively low (< 12.0)
+            if vix_ltp < 12.0:
+                vix_stress = min(vix_stress, 0.5)
+
+            vix_stress = float(np.clip(vix_stress, -2.0, 4.0))
+        else:
+            vix_stress = 0.0  # Neutral fallback if VIX quote is unavailable
+
+        comps = LATEST_STRESS_METRICS.get("components", {})
+        brent = float(comps.get("Brent Crude", 0.0))
+        gold = float(comps.get("Gold", 0.0))
+        usdinr = float(comps.get("USDINR", 0.0))
+        us10y = float(comps.get("US10Y", 0.0))
+        
+        stress = (brent * 0.15) + (vix_stress * 0.20) + \
+                 (gold * 0.20) + (usdinr * 0.25) + (us10y * 0.20)
+        
+        GLOBAL_STRESS_VAL = float(stress)
+        SYSTEM_HALT = bool(GLOBAL_STRESS_VAL >= 2.0)
+        
+    except Exception as e:
+        print(f"[METRICS ERROR] {e}")
+        traceback.print_exc()
+
+def daily_morning_reset():
+    global STOCKS_SOLD_TODAY, REALIZED_PNL_STATE
+    STOCKS_SOLD_TODAY.clear()
+    with POSITIONS_LOCK:
+        REALIZED_PNL_STATE['daily'] = 0.0
+        REALIZED_PNL_STATE['date'] = get_ist().strftime('%Y-%m-%d')
+    logging.info("Morning reset complete: STOCKS_SOLD_TODAY and Daily PnL cleared.")
+
+# ==========================================
+# 6. INITIALIZATION & SCHEDULER
+# ==========================================
+if __name__ == "__main__":
+    _INSTANCE_LOCK_SOCKET = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        _INSTANCE_LOCK_SOCKET.bind(("127.0.0.1", 47291))
+    except OSError:
+        print("[!] Another instance of the trading bot is already running! Exiting.")
+        logging.error("Duplicate bot instance blocked (port 47291 already in use).")
+        raise SystemExit(1)
+
+    init_db()
+    signal.signal(signal.SIGINT, handle_exit)
+    fetch_nifty500_symbols()
+    
+    try:
+        kite = KiteConnect(api_key=os.getenv("KITE_API_KEY"), timeout=20)
+        kite.set_access_token(os.getenv("KITE_ACCESS_TOKEN"))
+        with KITE_LOCK:
+            inst_nse = kite.instruments("NSE")
+            inst_bse = kite.instruments("BSE")
+            INFO_MAP = {}
+
+            # 1. Default: Load all NSE equities & indices first
+            for r in inst_nse:
+                if r['segment'] in ['NSE', 'INDICES']:
+                    INFO_MAP[r['tradingsymbol']] = {
+                        'token': r['instrument_token'],
+                        'tick': r['tick_size'],
+                        'exchange': kite.EXCHANGE_NSE
+                    }
+
+            # 2. Fallback: Add BSE ONLY if the stock is not listed on NSE
+            for r in inst_bse:
+                if r['segment'] == 'BSE' and r['tradingsymbol'] not in INFO_MAP:
+                    INFO_MAP[r['tradingsymbol']] = {
+                        'token': r['instrument_token'],
+                        'tick': r['tick_size'],
+                        'exchange': kite.EXCHANGE_BSE
+                    }
+            
+        start_ticker(os.getenv("KITE_API_KEY"), os.getenv("KITE_ACCESS_TOKEN"))
+        
+    except Exception as e: 
+        print(f"Kite Init Failed: {e}")
+        exit(1)
+        
+    sync_holdings_with_kite()
+    update_corporate_calendar()
+    
+    threading.Thread(target=populate_cache_on_start, daemon=True).start()
+    threading.Thread(target=background_stress_worker, daemon=True).start()
+    threading.Thread(target=job_monitor_exits, daemon=True).start()
+    
+    schedule.every(30).seconds.do(job_update_metrics)
+    schedule.every(30).seconds.do(job_hybrid_scanner)
+    schedule.every(60).seconds.do(display_dashboard)
+    schedule.every(2).minutes.do(update_sector_rankings_logic)
+    schedule.every(10).minutes.do(sync_holdings_with_kite)
+    schedule.every().day.at("09:00").do(daily_morning_reset)
+    schedule.every().day.at("09:00").do(update_corporate_calendar)
+    schedule.every().day.at("12:30").do(update_corporate_calendar, force_midday=True)
+    
+    while not SYSTEM_SHUTDOWN_SIGNAL:
+        schedule.run_pending()
+        time.sleep(1)
+
+    for s, peak in list(LIVE_PEAK_MAP.items()):
+        if peak > LAST_DB_PEAK_SAVED.get(s, 0.0):
+            DB_QUEUE.put(("UPDATE position_metadata SET max_price=? WHERE symbol=?", (peak, s)))
+            LAST_DB_PEAK_SAVED[s] = peak
+    DB_QUEUE.join()
+    _INSTANCE_LOCK_SOCKET.close()

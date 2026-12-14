@@ -1,0 +1,339 @@
+"""Third-party market-data gateways.
+
+This module isolates the "fetch data from the internet" concern behind one
+abstract interface (:class:`MarketDataProvider`), an Adapter for the real
+third-party API (:class:`YFinanceProvider`), and an in-memory fake for
+tests and demos (:class:`MockMarketDataProvider`).
+
+Design notes:
+    * The analyzer never imports a concrete provider; it receives one
+      via constructor injection (Dependency Inversion).  Swapping the
+      data source — or mocking it — changes no analysis code.
+    * The real provider is deliberately thin: it translates vendor
+      payloads into :mod:`~analyzer.stocks.models` value objects and
+      raises :class:`ProviderError` on failure.  Auth/keys are the
+      caller's problem, exactly as requested.
+    * ``yfinance`` is an *optional* dependency: it is imported lazily
+      inside :meth:`YFinanceProvider.get_history` so tests and the mock
+      never need it installed.
+
+Public API:
+    ProviderError: raised when a provider cannot deliver usable data.
+    MarketDataProvider: abstract interface.
+    YFinanceProvider: adapter over the Yahoo Finance API via yfinance.
+    MockMarketDataProvider: deterministic, dependency-free fake.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from datetime import date, timedelta
+from typing import Callable
+
+from analyzer.stocks.models import Bar, Quote
+
+
+class ProviderError(RuntimeError):
+    """Raised when a provider cannot return usable market data."""
+
+
+class MarketDataProvider(ABC):
+    """Abstract gateway for historical bars and live-ish quotes.
+
+    Concrete providers only translate vendor payloads into
+    :class:`Bar <analyzer.stocks.models.Bar>` /
+    :class:`Quote <analyzer.stocks.models.Quote>` value objects — never
+    analyse, never persist.  Errors are reported by raising
+    :class:`ProviderError` rather than returning sentinel values, so
+    callers cannot silently analyse garbage.
+    """
+
+    @abstractmethod
+    def available_symbols(self) -> list[str]:
+        """Return the symbols this provider can serve.
+
+        Returns:
+            A list of ticker symbols.
+        """
+
+    @abstractmethod
+    def get_history(self, symbol: str, days: int = 200) -> list[Bar]:
+        """Return daily bars for ``symbol``, oldest first.
+
+        Args:
+            symbol: the ticker to fetch.
+            days: how many calendar days of history to request.
+
+        Returns:
+            Up to ``days`` worth of daily bars, oldest first, with any
+            still-open final candle removed by the provider.
+
+        Raises:
+            ProviderError: when the symbol is unknown or the vendor
+                call fails.
+        """
+
+    @abstractmethod
+    def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Return latest quotes for ``symbols``.
+
+        Args:
+            symbols: the tickers to quote.
+
+        Returns:
+            A dict mapping each requested symbol to its
+            :class:`Quote <analyzer.stocks.models.Quote>`.
+
+        Raises:
+            ProviderError: when the vendor call fails outright.
+        """
+
+
+class MockMarketDataProvider(MarketDataProvider):
+    """Deterministic, dependency-free provider for tests and demos.
+
+    The fake is configured with two callables, so tests script the exact
+    market shape they need without any patching:
+
+    * ``history_factory`` maps a symbol to a list of :class:`Bar`.
+    * ``quotes_factory`` maps a symbol to a :class:`Quote`.
+
+    Both default to synthetic series with a mild uptrend, so the provider
+    works out of the box for the demo endpoints.
+
+    Args:
+        history_factory: optional callable producing bars per symbol.
+        quotes_factory: optional callable producing quotes per symbol.
+        symbols: optional fixed universe; defaults to the keys of the
+            history factory.
+    """
+
+    def __init__(
+        self,
+        history_factory: Callable[[str], list[Bar]] | None = None,
+        quotes_factory: Callable[[str], Quote] | None = None,
+        symbols: list[str] | None = None,
+    ) -> None:
+        """Store the test doubles.
+
+        Args:
+            history_factory: per-symbol bar factory.
+            quotes_factory: per-symbol quote factory.
+            symbols: optional explicit universe.
+        """
+        self._history_factory = history_factory or self._default_history
+        self._quotes_factory = quotes_factory or self._default_quote
+        self._symbols = symbols
+
+    @staticmethod
+    def _default_history(symbol: str) -> list[Bar]:
+        """Build a mild-uptrend synthetic series for ``symbol``.
+
+        Args:
+            symbol: the symbol to synthesise (used only to seed the
+                starting price deterministically).
+
+        Returns:
+            220 daily bars ending yesterday.
+        """
+        start = 100.0 + (sum(map(ord, symbol)) % 50)
+        today = date.today()
+        bars = []
+        for i in range(220):
+            day = today - timedelta(days=220 - i)
+            close = start + i * 0.5
+            bars.append(
+                Bar(
+                    day=day,
+                    open=close - 0.4,
+                    high=close + 0.6,
+                    low=close - 0.8,
+                    close=close,
+                    volume=1_000_000 + i * 100,
+                )
+            )
+        return bars
+
+    @staticmethod
+    def _default_quote(symbol: str) -> Quote:
+        """Build a synthetic at-channel quote for ``symbol``.
+
+        Args:
+            symbol: the symbol to synthesise.
+
+        Returns:
+            A quote whose last price equals the previous close, i.e. a
+            neutral +0.0% day.
+        """
+        history_len = 220
+        base = 100.0 + (sum(map(ord, symbol)) % 50)
+        last_close = base + (history_len - 1) * 0.5
+        return Quote(symbol=symbol, last_price=last_close, previous_close=last_close)
+
+    def available_symbols(self) -> list[str]:
+        """Return the configured universe of symbols.
+
+        Returns:
+            The explicit universe if given, otherwise the symbols the
+            history factory can serve (discovered lazily, so by default
+            an empty list — inject ``symbols`` or factories in tests).
+        """
+        return list(self._symbols) if self._symbols else []
+
+    def get_history(self, symbol: str, days: int = 200) -> list[Bar]:
+        """Return the scripted (or synthetic) bars for ``symbol``.
+
+        Args:
+            symbol: the ticker to fetch.
+            days: maximum number of trailing bars to return.
+
+        Returns:
+            The bars from the history factory, truncated to ``days``
+            trailing bars, oldest first.
+
+        Raises:
+            ProviderError: when the history factory raises.
+        """
+        try:
+            bars = self._history_factory(symbol)
+        except ProviderError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            raise ProviderError(f"mock history failed for {symbol!r}: {exc}") from exc
+        return bars[-days:]
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Return the scripted (or synthetic) quotes for ``symbols``.
+
+        Args:
+            symbols: the tickers to quote.
+
+        Returns:
+            A dict mapping each requested symbol to its quote.
+
+        Raises:
+            ProviderError: when the quotes factory raises.
+        """
+        try:
+            return {s: self._quotes_factory(s) for s in symbols}
+        except ProviderError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            raise ProviderError(f"mock quotes failed: {exc}") from exc
+
+
+class YFinanceProvider(MarketDataProvider):
+    """Adapter over Yahoo Finance data via the optional ``yfinance`` package.
+
+    The provider maps vendor frames onto :class:`Bar` and
+    :class:`Quote <analyzer.stocks.models.Quote>` value objects and drops
+    any still-open final candle, mirroring the crude bot's "drop today's
+    incomplete bar" guard.  ``yfinance`` is imported lazily so the rest
+    of the app (and the test suite) runs without it.
+
+    Raises:
+        ProviderError: when ``yfinance`` is not installed, the symbol is
+            unknown, or the vendor call fails.
+    """
+
+    def __init__(self) -> None:
+        """Initialise the adapter (no network I/O happens here)."""
+        self._module = None
+
+    def _yf(self):  # type: ignore[no-untyped-def]
+        """Import and cache the ``yfinance`` module lazily.
+
+        Returns:
+            The ``yfinance`` module.
+
+        Raises:
+            ProviderError: when the optional dependency is missing.
+        """
+        if self._module is None:
+            try:
+                import yfinance  # noqa: PLC0415 - deliberate lazy import
+            except ImportError as exc:
+                raise ProviderError(
+                    "yfinance is not installed; run `uv add yfinance` "
+                    "or use the MockMarketDataProvider"
+                ) from exc
+            self._module = yfinance
+        return self._module
+
+    def available_symbols(self) -> list[str]:
+        """Return the demo universe of NIFTY-ish large caps.
+
+        Returns:
+            A static list of Yahoo-compatible ticker symbols.
+        """
+        return ["^NSEI", "^INDIAVIX", "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS"]
+
+    def get_history(self, symbol: str, days: int = 200) -> list[Bar]:
+        """Fetch daily bars for ``symbol`` from Yahoo Finance.
+
+        Args:
+            symbol: the Yahoo-compatible ticker (e.g. ``"RELIANCE.NS"``).
+            days: how many calendar days of history to request.
+
+        Returns:
+            Completed daily bars, oldest first.  A final bar dated today
+            is dropped, since it is still forming.
+
+        Raises:
+            ProviderError: when the vendor call fails or returns no
+                usable rows.
+        """
+        yf = self._yf()
+        try:
+            frame = yf.Ticker(symbol).history(period=f"{days}d", timeout=15)
+        except Exception as exc:
+            raise ProviderError(f"history fetch failed for {symbol!r}: {exc}") from exc
+        if frame is None or frame.empty or "Close" not in frame:
+            raise ProviderError(f"no usable history for {symbol!r}")
+
+        frame = frame.dropna(subset=["Close"])
+        if len(frame) > 1 and frame.index[-1].date() == date.today():
+            frame = frame.iloc[:-1]  # drop today's still-open candle
+
+        bars = [
+            Bar(
+                day=row.Index.date(),
+                open=float(getattr(row, "Open", row.Close)),
+                high=float(getattr(row, "High", row.Close)),
+                low=float(getattr(row, "Low", row.Close)),
+                close=float(row.Close),
+                volume=float(getattr(row, "Volume", 0.0)),
+            )
+            for row in frame.itertuples()
+        ]
+        return bars
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Fetch latest quotes for ``symbols`` from Yahoo Finance.
+
+        Args:
+            symbols: the Yahoo-compatible tickers to quote.
+
+        Returns:
+            A dict mapping each requested symbol to its
+            :class:`Quote <analyzer.stocks.models.Quote>`.
+
+        Raises:
+            ProviderError: when the vendor call fails outright;
+                individual unknown symbols yield a zeroed quote instead.
+        """
+        yf = self._yf()
+        quotes: dict[str, Quote] = {}
+        for symbol in symbols:
+            try:
+                frame = yf.Ticker(symbol).history(period="5d", timeout=15)
+                if frame is None or frame.empty:
+                    quotes[symbol] = Quote(symbol, 0.0, 0.0)
+                    continue
+                closes = frame["Close"].dropna()
+                last = float(closes.iloc[-1])
+                prev = float(closes.iloc[-2]) if len(closes) > 1 else last
+                quotes[symbol] = Quote(symbol, last, prev)
+            except Exception as exc:
+                raise ProviderError(f"quote fetch failed for {symbol!r}: {exc}") from exc
+        return quotes

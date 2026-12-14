@@ -106,6 +106,31 @@ curl -s -X POST http://127.0.0.1:5000/api/heaviest \
 `items` must be a list of `{...}` objects, each with a (numeric or numeric
 string) `weight`. A missing or non-numeric weight returns `400`.
 
+## Stock analysis
+
+The `analyzer.stocks` sub-package ports the analysis core of a crude
+NIFTY-500 trading bot (see
+[`docs/crude_bot_reference.txt`](docs/crude_bot_reference.txt)) as a clean,
+fully tested library: regression-channel z-scores, three signal strategies
+(SNIPER_PIVOT / SNIPER / MOMENTUM), market breadth and macro stress.
+Design rationale and patterns: [`docs/stock-analysis-design.md`](docs/stock-analysis-design.md).
+
+```bash
+uv run analyzer-web   # stocks API served alongside the item-sorting API
+```
+
+| Endpoint | Method | Body / query | Response |
+|---|---|---|---|
+| `/api/stocks/symbols` | GET | — | `{"symbols": [...]}` |
+| `/api/stocks/scan` | GET | `?stress=0.0` (optional) | `{"analyses": [...]}` |
+| `/api/stocks/analyze` | POST | `{"symbol": "...", "stress": 0.0}` | `{"analysis": {...}}` |
+| `/api/stocks/breadth` | GET | — | `{"breadth": {...}}` |
+| `/api/stocks/stress` | POST | `{"vix": 1.2, "brent": -0.4}` | `{"stress": {...}}` |
+
+By default the API runs on a deterministic **mock provider** (no network).
+For real third-party data: `uv add yfinance`, then
+`ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web`.
+
 ## Development
 
 Setting up on **Windows**? Follow the step-by-step guide:
