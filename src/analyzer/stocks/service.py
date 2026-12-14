@@ -17,13 +17,15 @@ Public API:
 
 from __future__ import annotations
 
+from typing import Callable
+
 from analyzer.stocks.indicators import DEFAULT_WINDOW, fit_channel, mean_of_last, z_score
 from analyzer.stocks.market import (
     BreadthThresholds,
     MarketBreadthCalculator,
     StressCalculator,
 )
-from analyzer.stocks.models import MarketBreadth, StressMetrics, SymbolAnalysis
+from analyzer.stocks.models import Bar, MarketBreadth, StressMetrics, SymbolAnalysis
 from analyzer.stocks.providers import (
     MarketDataProvider,
     MockMarketDataProvider,
@@ -49,6 +51,9 @@ class StockAnalysisService:
         breadth_thresholds: optional custom breadth health thresholds.
         channel_window: number of trailing closes the channel fits;
             defaults to 200 like the crude bot.
+        stress_loader: optional zero-arg callable returning macro
+            component z-scores; used by :meth:`global_stress` when no
+            explicit components are passed (e.g. by the dashboard).
     """
 
     def __init__(
@@ -57,6 +62,7 @@ class StockAnalysisService:
         signal_engine: SignalEngine | None = None,
         breadth_thresholds: BreadthThresholds | None = None,
         channel_window: int = DEFAULT_WINDOW,
+        stress_loader: Callable[[], dict[str, float]] | None = None,
     ) -> None:
         """Store collaborators and build default calculators.
 
@@ -65,12 +71,14 @@ class StockAnalysisService:
             signal_engine: optional strategy pipeline override.
             breadth_thresholds: optional breadth threshold override.
             channel_window: trailing-close window for the channel fit.
+            stress_loader: optional macro component z-score source.
         """
         self._provider = provider
         self._engine = signal_engine or SignalEngine()
         self._breadth = MarketBreadthCalculator(breadth_thresholds)
         self._stress = StressCalculator()
         self._channel_window = channel_window
+        self._stress_loader = stress_loader
 
     def analyze_symbol(self, symbol: str, stress: float = 0.0) -> SymbolAnalysis:
         """Run the full pipeline for one symbol.
@@ -194,19 +202,21 @@ class StockAnalysisService:
         ]
         return self._breadth.calculate(changes)
 
-    def global_stress(self, components: dict[str, float]) -> StressMetrics:
-        """Blend supplied component z-scores into the stress score.
+    def global_stress(self, components: dict[str, float] | None = None) -> StressMetrics:
+        """Blend macro component z-scores into the stress score.
 
         Args:
             components: per-component z-scores (``vix``, ``brent``,
-                ``gold``, ``usdinr``, ``us10y``).  Callers get these
-                from whatever macro source they like — the crude bot
-                pulled them from Yahoo Finance background threads.
+                ``gold``, ``usdinr``, ``us10y``).  When omitted, the
+                injected ``stress_loader`` is consulted; with neither,
+                all components default to 0.0.
 
         Returns:
             The weighted :class:`StressMetrics
             <analyzer.stocks.models.StressMetrics>`.
         """
+        if components is None:
+            components = self._stress_loader() if self._stress_loader else {}
         return self._stress.calculate(components)
 
     @property
@@ -226,6 +236,26 @@ class StockAnalysisService:
         """
         return self._provider.available_symbols()
 
+    def history_for(self, symbol: str, days: int | None = None) -> list[Bar]:
+        """Return raw OHLCV bars for one symbol.
+
+        A thin, read-only facade over the provider's history — the web
+        layer uses it to draw charts without reaching into the private
+        provider reference.
+
+        Args:
+            symbol: the ticker to fetch bars for.
+            days: how many trailing bars to return; defaults to the
+                service's channel window.
+
+        Returns:
+            Bars oldest-first; empty when the symbol has no history.
+
+        Raises:
+            ProviderError: when the provider cannot deliver data.
+        """
+        return self._provider.get_history(symbol, days=days or self._channel_window)
+
 
 def create_analysis_service(
     provider: str = "mock",
@@ -234,27 +264,40 @@ def create_analysis_service(
     """Factory: build a :class:`StockAnalysisService` by provider name.
 
     Args:
-        provider: ``"mock"`` for the deterministic fake (default, safe
-            for tests and demos) or ``"yfinance"`` for the real
+        provider: ``"kite-mock"`` for the committed Kite-API-shaped mock
+            files (default for the web app), ``"mock"`` for the synthetic
+            in-memory fake used by tests, or ``"yfinance"`` for the real
             third-party adapter.
         strategies: optional strategy pipeline override.
 
     Returns:
-        A fully wired service.
+        A fully wired service; when the chosen provider exposes a
+        ``stress_components()`` callable it is injected as the service's
+        macro-stress source.
 
     Raises:
         ValueError: when ``provider`` names an unknown backend.
     """
+    market_provider: MarketDataProvider
     if provider == "mock":
-        market_provider: MarketDataProvider = MockMarketDataProvider(
+        market_provider = MockMarketDataProvider(
             symbols=["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"]
         )
+    elif provider == "kite-mock":
+        from analyzer.stocks.providers import KiteMockProvider  # noqa: PLC0415
+
+        market_provider = KiteMockProvider()
     elif provider == "yfinance":
         from analyzer.stocks.providers import YFinanceProvider  # noqa: PLC0415
 
         market_provider = YFinanceProvider()
     else:
-        raise ValueError(f"unknown provider {provider!r}; expected 'mock' or 'yfinance'")
+        raise ValueError(
+            f"unknown provider {provider!r}; expected 'kite-mock', 'mock' or 'yfinance'"
+        )
 
+    stress_loader = getattr(market_provider, "stress_components", None)
     engine = SignalEngine(strategies) if strategies else SignalEngine()
-    return StockAnalysisService(market_provider, signal_engine=engine)
+    return StockAnalysisService(
+        market_provider, signal_engine=engine, stress_loader=stress_loader
+    )

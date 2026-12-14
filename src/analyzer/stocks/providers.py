@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import date, timedelta
+import json
+from pathlib import Path
 from typing import Callable
 
 from analyzer.stocks.models import Bar, Quote
@@ -220,6 +222,138 @@ class MockMarketDataProvider(MarketDataProvider):
             raise
         except Exception as exc:  # pragma: no cover - defensive
             raise ProviderError(f"mock quotes failed: {exc}") from exc
+
+
+class KiteMockProvider(MarketDataProvider):
+    """File-based provider serving committed, Kite-API-shaped mock data.
+
+    The payloads in ``src/analyzer/stocks/mock_data/`` mirror the real
+    Kite Connect REST responses exactly (``/quote`` and
+    ``/instruments/historical`` candle arrays), so this provider doubles
+    as the parser blueprint for a future real ``KiteProvider``: the only
+    difference would be reading the JSON over HTTP with an access token
+    instead of from disk.
+
+    Files consumed:
+        ``kite_historical.json`` — ``{"NSE:SYM": {"candles": [[ts, o, h,
+            l, c, v], ...]}}`` per symbol.
+        ``kite_quotes.json`` — ``{"NSE:SYM": {"last_price": ...,
+            "ohlc": {"close": ...}}}`` per symbol.
+        ``kite_macro.json`` — stress component z-scores
+            (``vix``, ``brent``, ``gold``, ``usdinr``, ``us10y``).
+
+    Args:
+        data_dir: directory holding the mock JSON files; defaults to the
+            packaged ``mock_data`` folder.
+
+    Raises:
+        ProviderError: when a data file is missing or unparseable.
+    """
+
+    def __init__(self, data_dir: Path | None = None) -> None:
+        """Load the three Kite-shaped JSON payloads into memory.
+
+        Args:
+            data_dir: optional override of the packaged data directory.
+        """
+        self._data_dir = data_dir or Path(__file__).resolve().parent / "mock_data"
+        self._historical = self._load_json("kite_historical.json")
+        self._quotes = self._load_json("kite_quotes.json")
+        self._macro = self._load_json("kite_macro.json")
+
+    def _load_json(self, name: str) -> dict:
+        """Read and decode one mock-data file.
+
+        Args:
+            name: file name inside the data directory.
+
+        Returns:
+            The decoded JSON object.
+
+        Raises:
+            ProviderError: when the file is missing or invalid JSON.
+        """
+        path = self._data_dir / name
+        try:
+            return json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProviderError(f"mock data file {path} is unusable: {exc}") from exc
+
+    def available_symbols(self) -> list[str]:
+        """Return the symbols present in the mock historical data.
+
+        Returns:
+            Sorted ticker symbols (exchange prefix stripped).
+        """
+        return sorted(key.split(":", 1)[-1] for key in self._historical)
+
+    def get_history(self, symbol: str, days: int = 200) -> list[Bar]:
+        """Return the scripted daily bars for ``symbol``.
+
+        Args:
+            symbol: the ticker (with or without the ``NSE:`` prefix).
+            days: maximum number of trailing bars to return.
+
+        Returns:
+            Completed daily bars, oldest first; a final candle dated
+            today is dropped, mirroring the real provider's guard.
+
+        Raises:
+            ProviderError: when the symbol is unknown.
+        """
+        key = symbol if ":" in symbol else f"NSE:{symbol}"
+        if key not in self._historical:
+            raise ProviderError(f"no mock history for {symbol!r}")
+        bars: list[Bar] = []
+        for row in self._historical[key]["candles"]:
+            bars.append(
+                Bar(
+                    day=date.fromisoformat(str(row[0])[:10]),
+                    open=float(row[1]),
+                    high=float(row[2]),
+                    low=float(row[3]),
+                    close=float(row[4]),
+                    volume=float(row[5]),
+                )
+            )
+        if bars and bars[-1].day == date.today():
+            bars = bars[:-1]  # drop today's still-open candle
+        return bars[-days:]
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Return the scripted quotes for ``symbols``.
+
+        Args:
+            symbols: the tickers to quote.
+
+        Returns:
+            A dict mapping each requested symbol to its
+            :class:`Quote <analyzer.stocks.models.Quote>` (previous close
+            taken from the Kite ``ohlc.close`` field).
+
+        Raises:
+            ProviderError: when a symbol is unknown.
+        """
+        quotes: dict[str, Quote] = {}
+        for symbol in symbols:
+            key = symbol if ":" in symbol else f"NSE:{symbol}"
+            if key not in self._quotes:
+                raise ProviderError(f"no mock quote for {symbol!r}")
+            payload = self._quotes[key]
+            quotes[symbol] = Quote(
+                symbol=symbol,
+                last_price=float(payload["last_price"]),
+                previous_close=float(payload.get("ohlc", {}).get("close", 0.0)),
+            )
+        return quotes
+
+    def stress_components(self) -> dict[str, float]:
+        """Return the scripted macro stress component z-scores.
+
+        Returns:
+            A dict such as ``{"vix": -0.4, "brent": 0.2, ...}``.
+        """
+        return {k: float(v) for k, v in self._macro.items()}
 
 
 class YFinanceProvider(MarketDataProvider):

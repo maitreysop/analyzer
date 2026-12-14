@@ -1,0 +1,62 @@
+{
+ "NSE:RELIANCE": {
+  "last_price": 2919.81,
+  "ohlc": {
+   "open": 2908.03,
+   "high": 2915.91,
+   "low": 2905.68,
+   "close": 2915.91
+  },
+  "volume": 1318676
+ },
+ "NSE:TCS": {
+  "last_price": 4162.61,
+  "ohlc": {
+   "open": 4182.42,
+   "high": 4188.73,
+   "low": 4155.73,
+   "close": 4155.73
+  },
+  "volume": 1681270
+ },
+ "NSE:INFY": {
+  "last_price": 1880.19,
+  "ohlc": {
+   "open": 1878.69,
+   "high": 1886.28,
+   "low": 1877.89,
+   "close": 1881.36
+  },
+  "volume": 1121105
+ },
+ "NSE:HDFCBANK": {
+  "last_price": 1627.8,
+  "ohlc": {
+   "open": 1627.29,
+   "high": 1630.94,
+   "low": 1625.5,
+   "close": 1628.29
+  },
+  "volume": 600266
+ },
+ "NSE:SBIN": {
+  "last_price": 393.56,
+  "ohlc": {
+   "open": 386.63,
+   "high": 394.25,
+   "low": 385.42,
+   "close": 394.25
+  },
+  "volume": 814605
+ },
+ "NSE:ITC": {
+  "last_price": 711.35,
+  "ohlc": {
+   "open": 714.42,
+   "high": 715.41,
+   "low": 709.69,
+   "close": 709.69
+  },
+  "volume": 931227
+ }
+}

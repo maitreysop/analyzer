@@ -15,24 +15,27 @@ from werkzeug.exceptions import HTTPException
 from . import get_heaviest, sort_by_weight
 from .stocks import create_analysis_service
 from .stocks.api import create_stocks_blueprint
+from .stocks.dashboard import create_dashboard_blueprint
 
 
 def _create_app() -> Flask:
     """Build the Flask app with all blueprints registered.
 
     The stock-analysis provider is chosen from the
-    ``ANALYZER_STOCK_PROVIDER`` environment variable (``mock`` by
-    default, ``yfinance`` for the real third-party API), so production
-    configuration never touches analysis code.
+    ``ANALYZER_STOCK_PROVIDER`` environment variable (``kite-mock`` by
+    default: the committed Kite-API-shaped mock data; ``mock`` for the
+    synthetic fake; ``yfinance`` for the real third-party API), so
+    production configuration never touches analysis code.
 
     Returns:
         The configured :class:`flask.Flask` application.
     """
     application = Flask(__name__)
     stock_service = create_analysis_service(
-        os.environ.get("ANALYZER_STOCK_PROVIDER", "mock")
+        os.environ.get("ANALYZER_STOCK_PROVIDER", "kite-mock")
     )
     application.register_blueprint(create_stocks_blueprint(stock_service))
+    application.register_blueprint(create_dashboard_blueprint(stock_service))
     return application
 
 

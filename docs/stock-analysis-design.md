@@ -37,9 +37,9 @@ The analyzer app is an *analysis* tool, so only the **analysis core** was integr
 ## 3. Architecture
 
 ```
-providers.py ──► indicators.py ──► signals.py ──► service.py ──► api.py
- (Adapter)       (pure math)       (Strategy)      (Facade)      (Blueprint)
-                     ▲                  ▲              │
+providers.py ──► indicators.py ──► signals.py ──► service.py ─┬─► api.py        (JSON Blueprint)
+ (Adapter)       (pure math)       (Strategy)      (Facade)    └─► dashboard.py  (HTML Blueprint)
+                     ▲                  ▲              │              charting.py (SVG)
                      └── models.py ─────┴──────────────┘   market.py (breadth/stress)
                         (immutable dataclasses)
 ```
@@ -184,13 +184,75 @@ both in `.gitignore`.
 | **Adapter** | `YFinanceProvider`, `MockMarketDataProvider` | wrap vendor-specific payloads behind one interface |
 | **Strategy** | `SignalStrategy` subclasses + `SignalEngine` | each trigger rule is pluggable, testable, reorderable |
 | **Facade** | `StockAnalysisService` | one simple entry point over a 4-layer pipeline |
-| **Factory Method** | `create_analysis_service`, `create_stocks_blueprint` | wiring decisions live at composition root only |
+| **Factory Method** | `create_analysis_service`, `create_stocks_blueprint`, `create_dashboard_blueprint` | wiring decisions live at composition root only |
 | **Dependency Injection** | constructor params throughout | tests inject mocks; prod injects adapters; no global state anywhere |
 | **Value Object** | frozen dataclasses in `models.py` | thread-safe, `as_dict()`-ready, no primitive obsession |
 | **Null Object (flavour)** | `channel=None` + `z_score=None` on short history | "no data" is a valid, typed answer — not an exception path |
 | **Template Method (light)** | `SignalStrategy.evaluate` contract | the engine knows *how* to run strategies; each knows *when* to fire |
 
-## 5. The Zen of Python, applied
+## 5. Presentation layer: charting, dashboard and mock data
+
+### 5.1 Server-rendered SVG (`charting.py`)
+
+Charts are **pure functions from data to SVG strings** — no JavaScript,
+no CDN, no build tooling, no client state.  This is a deliberate choice:
+
+- *Simple is better than complex*: an SVG string is inspectable, testable
+  and diffable; a JS charting library would add a dependency, a build
+  step and untestable client behaviour.
+- *There should be one obvious way to do it*: the same `Bar`/`Channel`
+  model objects feed both the JSON API and the renderer.
+- Tests assert on SVG *structure* (candle counts, dashed bands), the
+  same way API tests assert on JSON.
+
+Two renderers:
+
+| Function | Input | Output |
+|---|---|---|
+| `candlestick_chart(bars, channel, bars_shown=120)` | `list[Bar]`, optional `Channel` | candles + solid midline + dashed ±2σ bands + gridlines |
+| `z_gauge(z)` | the current z-score | a −3σ…+3σ strip with SNIPER / caution / momentum zones tinted |
+
+### 5.2 HTML dashboard (`dashboard.py`)
+
+`create_dashboard_blueprint(service)` mirrors the JSON API factory: the
+blueprint is bound to an injected service and owns its own template
+folder (`stocks/templates/`).  Routes:
+
+| Route | Purpose |
+|---|---|
+| `GET /stocks` | full dashboard: symbol dropdown, chart + gauge for the selected symbol, scan table, breadth, stress |
+| `GET /stocks/chart/<symbol>.svg` | the candlestick chart standalone, `image/svg+xml`; 404 on unknown symbols |
+
+The page reuses exactly the service methods the API exposes — the
+presentation layer adds *no* analysis logic.  Symbol switching is a
+plain form GET (`?symbol=TCS`), so the dashboard works without
+JavaScript; `history_for()` was added to the service as a thin public
+read-only facade so the dashboard never reaches into the provider.
+
+### 5.3 Kite-shaped mock data (`KiteMockProvider`, `mock_data/`)
+
+`KiteMockProvider` is a fourth `MarketDataProvider` implementation that
+serves the committed files in `stocks/mock_data/`.  The payloads are
+byte-shaped like real Kite Connect REST responses (`/quote`, historical
+candle arrays `[ts, o, h, l, c, v]`), so the same parsing code paths run
+in tests and — later — against the live API.  Six NSE symbols, ~260
+sessions each, regenerated deterministically by
+`scripts/generate_mock_kite_data.py` (seed 42).  The generator tunes each
+symbol's price script against the analyzer's *own* `fit_channel`, so the
+fixtures exercise every outcome deliberately:
+
+| Symbol | Engineered outcome |
+|---|---|
+| TCS | z ≈ −1.8 → `SNIPER_PIVOT` fires |
+| INFY | z ≈ −1.5 → `SNIPER` fires |
+| ITC / RELIANCE | z ≈ 0.2–0.35 + midline crossover → `MOMENTUM` fires |
+| HDFCBANK / SBIN | neutral, no signal |
+
+Breadth and macro-stress fixtures are part of the same dataset, so the
+dashboard's summary panels run fully offline.  The web app's
+`ANALYZER_STOCK_PROVIDER` defaults to `kite-mock`.
+
+## 6. The Zen of Python, applied
 
 | Zen line | How it shaped the code |
 |---|---|
@@ -206,7 +268,7 @@ both in `.gitignore`.
 | *If the implementation is hard to explain, it's a bad idea.* | The whole pipeline is one diagram (§3) and one data-flow line. |
 | *Special cases aren't special enough to break the rules.* | Mock and real providers obey the same ABC; tests need no special paths. |
 
-## 6. Testing strategy (mocked data, no network, no auth)
+## 7. Testing strategy (mocked data, no network, no auth)
 
 | File | Covers |
 |---|---|
@@ -215,24 +277,33 @@ both in `.gitignore`.
 | `tests/test_market.py` | breadth classification, health thresholds, weighted stress blend, halt/pause flags |
 | `tests/test_service.py` | end-to-end with `MockMarketDataProvider`: scripted V-reversal fires `SNIPER_PIVOT`, short history → `None`, dead symbols skipped, breadth & stress roll-ups, factory |
 | `tests/test_api.py` | every endpoint's 200/400/404 paths, plus regression tests proving the original item-sorting API is untouched |
+| `tests/test_auth.py` | checksum signing, token exchange and `.env` loading against a fake transport |
+| `tests/test_charting.py` | SVG structure: candle counts, dashed ±2σ bands, empty-input cases, gauge zones |
+| `tests/test_dashboard.py` | `/stocks` 200 + sections, symbol selection & fallback, chart route + 404, provider-error page, app-factory wiring |
 
 The mock provider is configured with plain callables, so each test states
 its market scenario directly (`history_factory=…, quotes_factory=…`) — no
 `unittest.mock.patch`, no fixtures recording network traffic.
 
-## 7. Running it
+## 8. Running it
 
 ```bash
-uv run pytest                                   # 59 tests, fully mocked
-uv run analyzer-web                             # web app; stocks API on the mock provider
+uv run pytest                                   # 98 tests, fully mocked
+uv run analyzer-web                             # web app; dashboard at /stocks (kite-mock provider)
+ANALYZER_STOCK_PROVIDER=mock uv run analyzer-web       # small synthetic fake
 ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web   # real third-party data (needs `uv add yfinance`)
 
+# dashboard
+open http://127.0.0.1:5000/stocks
+curl -s http://127.0.0.1:5000/stocks/chart/TCS.svg | head -c 200
+
+# JSON API
 curl -s http://127.0.0.1:5000/api/stocks/scan | python3 -m json.tool
-curl -s -X POST http://127.0.0.1:5000/api/stocks/analyze -H 'Content-Type: application/json' -d '{"symbol": "RELIANCE.NS"}'
+curl -s -X POST http://127.0.0.1:5000/api/stocks/analyze -H 'Content-Type: application/json' -d '{"symbol": "RELIANCE"}'
 curl -s -X POST http://127.0.0.1:5000/api/stocks/stress -H 'Content-Type: application/json' -d '{"vix": 1.2, "brent": -0.4}'
 ```
 
-## 8. Deliberate limitations / next steps
+## 9. Deliberate limitations / next steps
 
 - **No persistence** — analyses are computed per request; a cache or the
   crude bot's SQLite layer can be added behind another provider-style
