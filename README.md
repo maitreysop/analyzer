@@ -175,13 +175,23 @@ npm run build      # rebuild into src/analyzer/stocks/static/dashboard/
 | Breadth panel | `GET /api/stocks/breadth` |
 | Stress panel | `GET /api/stocks/stress` |
 
-### Mock data
+### Mock data & the provider toggle
 
-`ANALYZER_STOCK_PROVIDER` defaults to `kite-mock`, which serves the
-committed files in `src/analyzer/stocks/mock_data/` — payloads shaped
-exactly like real Kite Connect responses (`/quote`, historical candle
-arrays, macro z-scores) for six NSE symbols over ~260 sessions. The data
-is generated deterministically by
+`ANALYZER_STOCK_PROVIDER` (in `.env` / the environment) selects the data
+source; it defaults to **mock**:
+
+| Value | Data source |
+|---|---|
+| `kite-mock` *(default)* | committed Kite-API-shaped files in `src/analyzer/stocks/mock_data/` — no network |
+| `kite` | **live Kite Connect API** — needs `KITE_API_KEY` + today's `KITE_ACCESS_TOKEN` in `.env` (run `uv run analyzer-kite-login` daily) |
+| `mock` | small synthetic in-memory fake |
+| `yfinance` | Yahoo Finance adapter (needs `uv add yfinance`) |
+
+With `kite`, the universe comes from `KITE_SYMBOLS` (comma-separated,
+defaults to `TCS,INFY,ITC,RELIANCE,HDFCBANK,SBIN`). The mock files are
+payload-shaped exactly like the real Kite responses (`/quote`, historical
+candle arrays, macro z-scores) for six NSE symbols over ~260 sessions,
+generated deterministically by
 [`scripts/generate_mock_kite_data.py`](scripts/generate_mock_kite_data.py)
 (seed 42, per-symbol price scripts tuned so specific signals fire):
 

@@ -20,6 +20,8 @@ Design notes:
 Public API:
     ProviderError: raised when a provider cannot deliver usable data.
     MarketDataProvider: abstract interface.
+    KiteProvider: adapter over the live Kite Connect REST API.
+    KiteMockProvider: file-based fake shaped like real Kite responses.
     YFinanceProvider: adapter over the Yahoo Finance API via yfinance.
     MockMarketDataProvider: deterministic, dependency-free fake.
 """
@@ -471,3 +473,248 @@ class YFinanceProvider(MarketDataProvider):
             except Exception as exc:
                 raise ProviderError(f"quote fetch failed for {symbol!r}: {exc}") from exc
         return quotes
+
+
+class KiteProvider(MarketDataProvider):
+    """Adapter over the live Kite Connect REST API (``api.kite.trade``).
+
+    The fourth ``MarketDataProvider`` implementation: same interface as
+    the mock, but reading real payloads over HTTP.  Kite endpoints used:
+
+    * ``GET /quote?i=EXCHANGE:SYMBOL`` — last price and previous close.
+    * ``GET /instruments?exchange=…`` — CSV dump mapping trading
+      symbols to numeric ``instrument_token``s (fetched once, cached).
+    * ``GET /instruments/historical/{token}/day`` — daily OHLCV candles.
+
+    HTTP is behind an injectable ``transport`` callable (same seam as
+    :class:`~analyzer.stocks.auth.KiteAuthClient`), so tests fake the
+    wire without sockets.  Auth lives in ``.env`` — the factory in
+    :mod:`analyzer.stocks.service` reads ``KITE_API_KEY`` and
+    ``KITE_ACCESS_TOKEN`` via
+    :func:`analyzer.stocks.auth.load_kite_api_session`.
+
+    Args:
+        api_key: the app's Kite Connect API key.
+        access_token: the day's access token (from ``analyzer-kite-login``).
+        symbols: the universe this provider serves, without the
+            exchange prefix (``["TCS", ...]``).
+        exchange: Kite exchange segment; defaults to ``"NSE"``.
+        transport: optional callable ``(url, headers) -> (status, text)``
+            replacing HTTP; defaults to a :mod:`urllib` GET.
+    """
+
+    BASE_URL = "https://api.kite.trade"
+
+    #: macro z-scores are outside Kite's scope; a neutral gate keeps
+    #: momentum strategies active unless another source provides them.
+    NEUTRAL_STRESS: dict[str, float] = {
+        "vix": 0.0,
+        "brent": 0.0,
+        "gold": 0.0,
+        "usdinr": 0.0,
+        "us10y": 0.0,
+    }
+
+    def __init__(
+        self,
+        api_key: str,
+        access_token: str,
+        symbols: list[str] | None = None,
+        exchange: str = "NSE",
+        transport: Callable[[str, dict[str, str]], "tuple[int, str]"] | None = None,
+    ) -> None:
+        """Store credentials and the HTTP stand-in.
+
+        Args:
+            api_key: the app's API key.
+            access_token: the day's access token.
+            symbols: optional universe override; defaults to the same
+                six NSE symbols the mock data covers.
+            exchange: exchange prefix for Kite requests.
+            transport: optional HTTP stand-in for tests.
+        """
+        import os
+
+        self._api_key = api_key
+        self._access_token = access_token
+        self._exchange = exchange
+        self._symbols = symbols or [
+            s.strip()
+            for s in os.environ.get(
+                "KITE_SYMBOLS", "TCS,INFY,ITC,RELIANCE,HDFCBANK,SBIN"
+            ).split(",")
+            if s.strip()
+        ]
+        self._transport = transport or self._urllib_get
+        self._instrument_tokens: dict[str, str] | None = None
+
+    @staticmethod
+    def _urllib_get(url: str, headers: dict[str, str]) -> tuple[int, str]:
+        """Default transport: a plain GET via :mod:`urllib`.
+
+        Args:
+            url: the full request URL.
+            headers: request headers.
+
+        Returns:
+            ``(status, body_text)``.
+        """
+        import urllib.request
+
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode()
+
+    def _get(self, path: str) -> dict | str:
+        """Authenticated GET returning decoded JSON (or raw CSV text).
+
+        Args:
+            path: path *and query* relative to :attr:`BASE_URL`.
+
+        Returns:
+            Decoded JSON for JSON endpoints, raw text for the
+            instruments CSV.
+
+        Raises:
+            ProviderError: on non-200 responses or undecodable bodies.
+        """
+        url = f"{self.BASE_URL}{path}"
+        headers = {
+            "X-Kite-Version": "3",
+            "Authorization": f"token {self._api_key}:{self._access_token}",
+        }
+        try:
+            status, text = self._transport(url, headers)
+        except Exception as exc:  # urllib raises a wide family
+            raise ProviderError(f"kite request to {path} failed: {exc}") from exc
+        if status != 200:
+            raise ProviderError(
+                f"kite request to {path} returned {status}: {text[:200]}"
+            )
+        if path.startswith("/instruments?"):
+            return text
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ProviderError(f"kite response from {path} is not JSON: {exc}") from exc
+
+    def available_symbols(self) -> list[str]:
+        """Return the configured universe (exchange prefix stripped).
+
+        Returns:
+            Sorted ticker symbols.
+        """
+        return sorted(self._symbols)
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Fetch last prices and previous closes from ``/quote``.
+
+        Args:
+            symbols: tickers, with or without the exchange prefix.
+
+        Returns:
+            A dict mapping each requested symbol to its
+            :class:`Quote <analyzer.stocks.models.Quote>`.
+
+        Raises:
+            ProviderError: when the vendor call fails outright;
+                individual unknown symbols yield a zeroed quote instead.
+        """
+        query = "&".join(
+            f"i={self._exchange}:{s.split(':', 1)[-1]}" for s in symbols
+        )
+        payload = self._get(f"/quote?{query}")
+        quotes: dict[str, Quote] = {}
+        for symbol in symbols:
+            key = symbol if ":" in symbol else f"{self._exchange}:{symbol}"
+            entry = (payload.get("data") or {}).get(key)
+            if not entry:
+                quotes[symbol] = Quote(symbol, 0.0, 0.0)
+                continue
+            quotes[symbol] = Quote(
+                symbol=symbol,
+                last_price=float(entry.get("last_price") or 0.0),
+                previous_close=float((entry.get("ohlc") or {}).get("close") or 0.0),
+            )
+        return quotes
+
+    def _token_for(self, symbol: str) -> str:
+        """Resolve a trading symbol to Kite's numeric instrument token.
+
+        Args:
+            symbol: ticker without the exchange prefix.
+
+        Returns:
+            The instrument token as a string.
+
+        Raises:
+            ProviderError: when the symbol is absent from the
+                exchange's instrument dump.
+        """
+        if self._instrument_tokens is None:
+            csv_text = self._get(f"/instruments?exchange={self._exchange}")
+            tokens: dict[str, str] = {}
+            lines = str(csv_text).strip().splitlines()
+            for line in lines[1:]:  # skip the header row
+                fields = line.split(",")
+                if len(fields) > 3 and fields[2] and fields[9] == "EQ":
+                    tokens[fields[2]] = fields[0]
+            self._instrument_tokens = tokens
+        if symbol not in self._instrument_tokens:
+            raise ProviderError(
+                f"unknown kite symbol {symbol!r} on {self._exchange}"
+            )
+        return self._instrument_tokens[symbol]
+
+    def get_history(self, symbol: str, days: int = 200) -> list[Bar]:
+        """Fetch completed daily candles from the historical endpoint.
+
+        Requests a generously padded date range (weekends and holidays
+        shrink the trading-day count), then trims to the last ``days``
+        completed candles.  A candle dated today is dropped, mirroring
+        the other providers.
+
+        Args:
+            symbol: the ticker (with or without the ``NSE:`` prefix).
+            days: how many completed daily bars to return.
+
+        Returns:
+            Bars oldest first.
+
+        Raises:
+            ProviderError: when the symbol is unknown or the vendor
+                call fails.
+        """
+        bare = symbol.split(":", 1)[-1]
+        token = self._token_for(bare)
+        today = date.today()
+        # calendar padding: Kite returns only trading days
+        from_day = today - timedelta(days=days * 2 + 10)
+        path = (
+            f"/instruments/historical/{token}/day"
+            f"?from={from_day.isoformat()}&to={today.isoformat()}"
+        )
+        payload = self._get(path)
+        candles = (payload.get("data") or {}).get("candles") or []
+        bars = [
+            Bar(
+                day=date.fromisoformat(str(row[0])[:10]),
+                open=float(row[1]),
+                high=float(row[2]),
+                low=float(row[3]),
+                close=float(row[4]),
+                volume=float(row[5]),
+            )
+            for row in candles
+            if str(row[0])[:10] != today.isoformat()  # drop the open candle
+        ]
+        return bars[-days:]
+
+    def stress_components(self) -> dict[str, float]:
+        """Return neutral macro z-scores (Kite serves no macro data).
+
+        Returns:
+            All-zero component z-scores, so the stress gate stays open
+            unless a dedicated macro source is configured.
+        """
+        return dict(self.NEUTRAL_STRESS)

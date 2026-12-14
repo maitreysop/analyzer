@@ -36,25 +36,35 @@ export function fetchStress() {
 }
 
 /**
- * Raw OHLCV candles for one symbol, oldest first.
+ * Raw OHLCV candles for one symbol, oldest first, normalized to the
+ * shape lightweight-charts expects (`time` instead of `date`).
  * @param {string} symbol
  * @param {number} [days]
- * @returns {Promise<{date: string, open: number, high: number, low: number, close: number, volume: number}[]>}
+ * @returns {Promise<{time: string, open: number, high: number, low: number, close: number, volume: number}[]>}
  */
 export function fetchHistory(symbol, days) {
   const query = days ? `?days=${days}` : "";
   return getJson(
     `/api/stocks/history/${encodeURIComponent(symbol)}${query}`,
-  ).then((b) => b.candles);
+  ).then((b) =>
+    b.candles.map((c) => ({
+      time: c.date,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: c.volume,
+    })),
+  );
 }
 
-/** Project the channel midline onto each candle date for charting. */
+/** Project the channel midline onto each candle time for charting. */
 export function channelOverlay(analysis, candles) {
   if (!analysis || !analysis.channel) return null;
   const { slope, intercept } = analysis.channel;
   const start = analysis.channel.start ?? 0;
   return candles.map((candle, i) => ({
-    time: candle.date,
+    time: candle.time,
     value: slope * (start + i) + intercept,
   }));
 }

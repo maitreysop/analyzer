@@ -265,9 +265,11 @@ def create_analysis_service(
 
     Args:
         provider: ``"kite-mock"`` for the committed Kite-API-shaped mock
-            files (default for the web app), ``"mock"`` for the synthetic
-            in-memory fake used by tests, or ``"yfinance"`` for the real
-            third-party adapter.
+            files (default for the web app), ``"kite"`` for the live
+            Kite Connect API (needs ``KITE_API_KEY`` and today's
+            ``KITE_ACCESS_TOKEN`` in ``.env``), ``"mock"`` for the
+            synthetic in-memory fake used by tests, or ``"yfinance"``
+            for the real third-party adapter.
         strategies: optional strategy pipeline override.
 
     Returns:
@@ -287,13 +289,20 @@ def create_analysis_service(
         from analyzer.stocks.providers import KiteMockProvider  # noqa: PLC0415
 
         market_provider = KiteMockProvider()
+    elif provider == "kite":
+        from analyzer.stocks.auth import load_kite_api_session  # noqa: PLC0415
+        from analyzer.stocks.providers import KiteProvider  # noqa: PLC0415
+
+        api_key, access_token = load_kite_api_session()
+        market_provider = KiteProvider(api_key, access_token)
     elif provider == "yfinance":
         from analyzer.stocks.providers import YFinanceProvider  # noqa: PLC0415
 
         market_provider = YFinanceProvider()
     else:
         raise ValueError(
-            f"unknown provider {provider!r}; expected 'kite-mock', 'mock' or 'yfinance'"
+            f"unknown provider {provider!r}; expected "
+            "'kite-mock', 'kite', 'mock' or 'yfinance'"
         )
 
     stress_loader = getattr(market_provider, "stress_components", None)

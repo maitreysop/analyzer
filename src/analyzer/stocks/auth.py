@@ -136,6 +136,41 @@ def load_kite_credentials(env_path: Path | None = None) -> KiteCredentials:
     return KiteCredentials(api_key=api_key, api_secret=api_secret)
 
 
+def load_kite_api_session(env_path: Path | None = None) -> tuple[str, str]:
+    """Read the API key and the day's access token from the ``.env`` file.
+
+    Args:
+        env_path: explicit path to a ``.env`` file; defaults to the
+            repository root's ``.env``.
+
+    Returns:
+        ``(api_key, access_token)`` — the pair the REST adapters need
+        in their ``Authorization: token key:token`` header.
+
+    Raises:
+        KiteAuthError: when the file is missing, or ``KITE_API_KEY``
+            / ``KITE_ACCESS_TOKEN`` is absent — the latter usually means
+            ``uv run analyzer-kite-login`` has not been run today.
+    """
+    path = env_path or DEFAULT_ENV_PATH
+    if not path.exists():
+        raise KiteAuthError(
+            f"{path} not found. Copy .env.sample to .env and add your "
+            "KITE_API_KEY / KITE_API_SECRET."
+        )
+    load_dotenv(path)
+    api_key = os.environ.get("KITE_API_KEY", "").strip()
+    access_token = os.environ.get("KITE_ACCESS_TOKEN", "").strip()
+    if not api_key:
+        raise KiteAuthError(f"Missing KITE_API_KEY in {path}")
+    if not access_token:
+        raise KiteAuthError(
+            f"Missing KITE_ACCESS_TOKEN in {path} — run "
+            "`uv run analyzer-kite-login` to obtain today's token."
+        )
+    return api_key, access_token
+
+
 class KiteAuthClient:
     """Client for the Kite Connect request-token login handshake.
 

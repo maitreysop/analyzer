@@ -23,9 +23,10 @@ def _create_app() -> Flask:
 
     The stock-analysis provider is chosen from the
     ``ANALYZER_STOCK_PROVIDER`` environment variable (``kite-mock`` by
-    default: the committed Kite-API-shaped mock data; ``mock`` for the
-    synthetic fake; ``yfinance`` for the real third-party API), so
-    production configuration never touches analysis code.
+    default: the committed Kite-API-shaped mock data; ``kite`` for the
+    live Kite Connect API; ``mock`` for the synthetic fake;
+    ``yfinance`` for the real third-party API), so production
+    configuration never touches analysis code.
 
     Returns:
         The configured :class:`flask.Flask` application.

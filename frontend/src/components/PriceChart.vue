@@ -18,14 +18,18 @@ let resizeObserver = null;
 
 function overlay(slope, intercept, offset, shift) {
   return props.candles.map((c, i) => ({
-    time: c.date,
+    time: c.time,
     value: slope * (i + offset) + intercept + (shift || 0),
   }));
 }
 
 function render() {
   if (!chart) return;
-  candleSeries.setData(props.candles);
+  // lightweight-charts requires { time, open, high, low, close }; the
+  // api client normalizes this, but guard anyway so a bad payload
+  // surfaces as an empty chart, not a crashed watcher.
+  const valid = props.candles.every((c) => typeof c.time === "string");
+  candleSeries.setData(valid ? props.candles : []);
   if (props.channel) {
     const { slope, intercept, std } = props.channel;
     // the channel is fitted over exactly this candle window

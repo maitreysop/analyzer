@@ -44,6 +44,7 @@ from analyzer.stocks.models import (
 )
 from analyzer.stocks.providers import (
     KiteMockProvider,
+    KiteProvider,
     MarketDataProvider,
     MockMarketDataProvider,
     ProviderError,
@@ -68,6 +69,7 @@ __all__ = [
     "KiteCredentials",
     "KiteSession",
     "KiteMockProvider",
+    "KiteProvider",
     "MarketBreadth",
     "MarketBreadthCalculator",
     "MarketDataProvider",

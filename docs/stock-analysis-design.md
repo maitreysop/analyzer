@@ -226,7 +226,7 @@ is the thin public read-only facade behind it.
 
 ### 5.3 Kite-shaped mock data (`KiteMockProvider`, `mock_data/`)
 
-`KiteMockProvider` is a fourth `MarketDataProvider` implementation that
+`KiteMockProvider` is a `MarketDataProvider` implementation that
 serves the committed files in `stocks/mock_data/`.  The payloads are
 byte-shaped like real Kite Connect REST responses (`/quote`, historical
 candle arrays `[ts, o, h, l, c, v]`), so the same parsing code paths run
@@ -246,6 +246,29 @@ fixtures exercise every outcome deliberately:
 Breadth and macro-stress fixtures are part of the same dataset, so the
 dashboard's summary panels run fully offline.  The web app's
 `ANALYZER_STOCK_PROVIDER` defaults to `kite-mock`.
+
+### 5.4 The provider toggle and the live `KiteProvider`
+
+`ANALYZER_STOCK_PROVIDER` selects the data source at composition time
+(`create_analysis_service`); it defaults to `kite-mock`:
+
+| Value | Source |
+|---|---|
+| `kite-mock` *(default)* | committed mock files, offline |
+| `kite` | live `KiteProvider` → `api.kite.trade` |
+| `mock` | small synthetic fake (tests) |
+| `yfinance` | Yahoo adapter |
+
+`KiteProvider` is the live counterpart the mock was blueprinting:
+`GET /quote` for prices, the `/instruments` CSV (fetched once, cached)
+to resolve trading symbols to `instrument_token`s, and
+`/instruments/historical/{token}/day` for daily candles.  Like the auth
+client, HTTP sits behind an injectable `transport` callable, so its
+tests script responses instead of opening sockets.  Credentials come
+from `.env` (`KITE_API_KEY` + the day's `KITE_ACCESS_TOKEN`, read by
+`load_kite_api_session`); the universe from `KITE_SYMBOLS`.  Kite
+serves no macro data, so its `stress_components()` returns neutral
+zeros — the stress gate stays open unless a dedicated source exists.
 
 ## 6. The Zen of Python, applied
 
@@ -273,6 +296,7 @@ dashboard's summary panels run fully offline.  The web app's
 | `tests/test_service.py` | end-to-end with `MockMarketDataProvider`: scripted V-reversal fires `SNIPER_PIVOT`, short history → `None`, dead symbols skipped, breadth & stress roll-ups, factory |
 | `tests/test_api.py` | every endpoint's 200/400/404 paths, plus regression tests proving the original item-sorting API is untouched |
 | `tests/test_auth.py` | checksum signing, token exchange and `.env` loading against a fake transport |
+| `tests/test_kite_provider.py` | live `KiteProvider` against a scripted transport: quote parsing, instrument-token resolution, today-candle drop, windowing, error paths, neutral stress gate |
 | `tests/test_dashboard.py` | static build serving (index + hashed assets, 503 on missing build) and the charting feed `GET /api/stocks/history/…` (candle shape, windowing, 404), global-stress GET |
 
 The mock provider is configured with plain callables, so each test states
