@@ -2,6 +2,9 @@
 
 Run with:
     uv run analyzer-web
+
+which compiles the Vue frontend (if not built yet) and then serves
+the API and dashboard.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from werkzeug.exceptions import HTTPException
 from .stocks import create_analysis_service
 from .stocks.api import create_stocks_blueprint
 from .stocks.dashboard import create_dashboard_blueprint
+from .stocks.frontend import ensure_frontend_built
 
 
 def _create_app() -> Flask:
@@ -65,7 +69,8 @@ def json_error(exc: HTTPException) -> tuple[dict, int]:
 
 
 def main() -> None:
-    """Start the development web server."""
+    """Build the dashboard frontend (when missing) and start the server."""
+    ensure_frontend_built()
     app.run(host="127.0.0.1", port=5000)
 
 

@@ -1,10 +1,12 @@
 """Tests for the static-serving dashboard blueprint and the APIs it consumes.
 
 The frontend is a Vue 3 + Vite build in ``stocks/static/dashboard/``;
-Flask only serves it and the JSON API.  These tests verify the serving
-routes and the history/stress endpoints the frontend calls — the Vue
-app itself is exercised by ``npm run build`` (compile-time) and would be
-covered by browser tests out of scope here.
+the compiled output is not committed — ``uv run analyzer-web`` builds
+it on the fly.  Flask only serves it and the JSON API.  These tests
+verify the serving routes (skipped when no build exists) and the
+history/stress endpoints the frontend calls — the Vue app itself is
+exercised by ``npm run build`` (compile-time) and would be covered by
+browser tests out of scope here.
 """
 
 from __future__ import annotations
@@ -15,6 +17,13 @@ import pytest
 
 from analyzer.app import _create_app
 from analyzer.stocks.dashboard import _DASHBOARD_DIR, create_dashboard_blueprint
+
+#: serving tests need the compiled Vite output, which is not committed
+requires_build = pytest.mark.skipif(
+    not (_DASHBOARD_DIR / "index.html").is_file(),
+    reason="frontend build not present; run `uv run analyzer-web` "
+    "or: cd frontend && npm run build",
+)
 
 
 @pytest.fixture(name="client")
@@ -28,15 +37,18 @@ def fixture_client():
 class TestDashboardServing:
     """``GET /`` serves the compiled Vue build."""
 
+    @requires_build
     def test_serves_built_index_html(self, client) -> None:
         response = client.get("/")
         assert response.status_code == 200
         assert "text/html" in response.mimetype
 
+    @requires_build
     def test_index_references_hashed_assets(self, client) -> None:
         html = client.get("/").get_data(as_text=True)
         assert "/assets/index-" in html, "Vite asset URLs present"
 
+    @requires_build
     def test_bundled_assets_are_served(self, client) -> None:
         html = client.get("/").get_data(as_text=True)
         assets = [

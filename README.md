@@ -11,11 +11,16 @@ From the project root:
 
 ```bash
 uv sync              # one-time: create .venv and install everything
-uv run analyzer-web  # start the web app + API
+uv run analyzer-web  # build the dashboard (first run; needs Node) and serve
 ```
 
 Then open **http://127.0.0.1:5000/** in your browser. Stop the server
 with `Ctrl+C`.
+
+The compiled Vue build is **not** committed: `analyzer-web` compiles
+the frontend into `src/analyzer/stocks/static/dashboard/` automatically
+before starting the server (skipped when a build already exists), so
+you need [Node.js ≥ 20](https://nodejs.org) installed once.
 
 ## The dashboard
 
@@ -32,14 +37,15 @@ backend is **API-only**. It shows:
 - **market breadth** (advances / declines / A-D ratio, health verdict);
 - **macro stress** (composite score, halt/pause verdict, components).
 
-The compiled build is committed, so the app runs with Python only.
-To modify the frontend you need Node ≥ 20:
+The compiled build is git-ignored. To modify the frontend you need
+Node ≥ 20:
 
 ```bash
 cd frontend
 npm install
 npm run dev        # hot-reload dev server; proxies /api to Flask :5000
 npm run build      # rebuild into src/analyzer/stocks/static/dashboard/
+rm -rf ../src/analyzer/stocks/static/dashboard   # or let analyzer-web rebuild
 ```
 
 ### Frontend → API mapping

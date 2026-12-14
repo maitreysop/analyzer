@@ -1,17 +1,19 @@
 """Static-asset blueprint serving the built Vue dashboard.
 
 The frontend lives in ``frontend/`` (Vue 3 + Vite + lightweight-charts)
-and is compiled by ``npm run build`` into
-``stocks/static/dashboard/``.  This blueprint only serves that build —
-**all dashboard data flows through the JSON API in
-:mod:`analyzer.stocks.api`**, keeping the Flask backend API-only.
+and is compiled on demand by
+:mod:`analyzer.stocks.frontend` (invoked automatically by
+``uv run analyzer-web``) into ``stocks/static/dashboard/``.  This
+blueprint only serves that build — **all dashboard data flows through
+the JSON API in :mod:`analyzer.stocks.api`**, keeping the Flask backend
+API-only.
 
 Routes:
     GET /            the built single-page dashboard (site root)
     GET /assets/…    hashed JS/CSS bundles from the Vite build
 
-Run ``cd frontend && npm install && npm run build`` after changing the
-frontend; Flask never needs Node at request time.
+The compiled output is not committed to git; ``analyzer-web`` builds it
+before starting the server.  Flask never needs Node at request time.
 """
 
 from __future__ import annotations
@@ -20,7 +22,8 @@ from pathlib import Path
 
 from flask import Blueprint, send_from_directory
 
-#: built frontend, relative to this file
+#: built frontend, relative to this file (written by
+#: :func:`analyzer.stocks.frontend.ensure_frontend_built`)
 _DASHBOARD_DIR = Path(__file__).parent / "static" / "dashboard"
 
 
