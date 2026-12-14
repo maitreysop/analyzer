@@ -128,36 +128,52 @@ uv run analyzer-web   # stocks API served alongside the item-sorting API
 | `/api/stocks/stress` | POST | `{"vix": 1.2, "brent": -0.4}` | `{"stress": {...}}` |
 
 By default the API runs on the committed **kite-mock provider** (see
-[Visual dashboard](#visual-dashboard)); the `mock` provider is a smaller
-synthetic fake, and for real third-party data: `uv add yfinance`, then
+[Dashboard](#dashboard)); the `mock` provider is a smaller synthetic
+fake, and for real third-party data: `uv add yfinance`, then
 `ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web`.
 
-## Visual dashboard
+## Dashboard
 
-The web app also serves a server-rendered HTML dashboard of the whole
-stock-analysis pipeline — **no JavaScript, no CDN, no build step** (charts
-are pre-rendered SVG):
+The stock dashboard is a **Vue 3 + Vite** single-page app (with
+[TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/)
+for candlesticks) that talks to the analyzer JSON API — the Flask
+backend is **API-only**. It shows:
+
+- an interactive **candlestick chart** per symbol with the fitted
+  regression channel (solid midline, dashed ±2σ bands);
+- a **z-score gauge** (SNIPER / momentum / neutral zones);
+- the **universe scan table** (price, change %, z-score, crossover,
+  average volume, fired signal) — click a row to switch charts;
+- **market breadth** (advances / declines / A-D ratio, health verdict);
+- **macro stress** (composite score, halt/pause verdict, components).
+
+### Running it
+
+The compiled build is committed, so the app runs with Python only:
 
 ```bash
 uv run analyzer-web
 # then open http://127.0.0.1:5000/stocks
 ```
 
-The page shows, per provider symbol:
+To modify the frontend you need Node ≥ 20:
 
-- a **candlestick chart** with the fitted regression channel (solid
-  midline, dashed ±2σ bands) — also available standalone at
-  `/stocks/chart/<symbol>.svg` as `image/svg+xml`;
-- a **z-score gauge** showing where price sits within the channel
-  (SNIPER / caution / momentum zones tinted);
-- the **universe scan table** (price, change %, z-score, crossover,
-  average volume, fired signal);
-- **market breadth** (advances / declines / A-D ratio, health verdict);
-- **macro stress** (composite score, halt/pause verdict, component
-  z-scores).
+```bash
+cd frontend
+npm install
+npm run dev        # hot-reload dev server; proxies /api to Flask :5000
+npm run build      # rebuild into src/analyzer/stocks/static/dashboard/
+```
 
-Pick the symbol from the dropdown (or `?symbol=TCS`) — switching symbols
-is a plain form GET, so it works without JavaScript.
+### Frontend → API mapping
+
+| Dashboard widget | JSON endpoint |
+|---|---|
+| Symbol dropdown | `GET /api/stocks/symbols` |
+| Candlestick chart | `GET /api/stocks/history/<symbol>?days=200` |
+| Scan table + z-score + signal | `GET /api/stocks/scan` |
+| Breadth panel | `GET /api/stocks/breadth` |
+| Stress panel | `GET /api/stocks/stress` |
 
 ### Mock data
 

@@ -35,7 +35,7 @@ def _create_app() -> Flask:
         os.environ.get("ANALYZER_STOCK_PROVIDER", "kite-mock")
     )
     application.register_blueprint(create_stocks_blueprint(stock_service))
-    application.register_blueprint(create_dashboard_blueprint(stock_service))
+    application.register_blueprint(create_dashboard_blueprint())
     return application
 
 

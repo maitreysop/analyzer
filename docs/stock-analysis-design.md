@@ -37,9 +37,9 @@ The analyzer app is an *analysis* tool, so only the **analysis core** was integr
 ## 3. Architecture
 
 ```
-providers.py ──► indicators.py ──► signals.py ──► service.py ─┬─► api.py        (JSON Blueprint)
- (Adapter)       (pure math)       (Strategy)      (Facade)    └─► dashboard.py  (HTML Blueprint)
-                     ▲                  ▲              │              charting.py (SVG)
+providers.py ──► indicators.py ──► signals.py ──► service.py ─┬─► api.py        (JSON API)
+ (Adapter)       (pure math)       (Strategy)      (Facade)    └─► dashboard.py  (static build server)
+                     ▲                  ▲              │              frontend/ (Vue 3 + Vite)
                      └── models.py ─────┴──────────────┘   market.py (breadth/stress)
                         (immutable dataclasses)
 ```
@@ -190,44 +190,39 @@ both in `.gitignore`.
 | **Null Object (flavour)** | `channel=None` + `z_score=None` on short history | "no data" is a valid, typed answer — not an exception path |
 | **Template Method (light)** | `SignalStrategy.evaluate` contract | the engine knows *how* to run strategies; each knows *when* to fire |
 
-## 5. Presentation layer: charting, dashboard and mock data
+## 5. Presentation layer: Vue dashboard and mock data
 
-### 5.1 Server-rendered SVG (`charting.py`)
+### 5.1 Separation: API-only backend, JS frontend
 
-Charts are **pure functions from data to SVG strings** — no JavaScript,
-no CDN, no build tooling, no client state.  This is a deliberate choice:
+The Flask backend serves **JSON only** (`api.py`); the dashboard is a
+**Vue 3 + Vite** single-page app in `frontend/` that consumes it.
+`dashboard.py` is a dumb static-file server for the compiled build.
+Rationale:
 
-- *Simple is better than complex*: an SVG string is inspectable, testable
-  and diffable; a JS charting library would add a dependency, a build
-  step and untestable client behaviour.
-- *There should be one obvious way to do it*: the same `Bar`/`Channel`
-  model objects feed both the JSON API and the renderer.
-- Tests assert on SVG *structure* (candle counts, dashed bands), the
-  same way API tests assert on JSON.
+- *One obvious way to do it*: every widget maps to a public JSON
+  endpoint (see §5.2) — the presentation layer adds no analysis logic.
+- Interactive candlestick charting (crosshair, zoom, pan) is a solved
+  client-side problem; TradingView's `lightweight-charts` (~45 kB gzip)
+  does it better than any server renderer.
+- The compiled build is committed, so *running* the app still needs
+  only Python; Node is required only to change the frontend.
 
-Two renderers:
+### 5.2 Frontend ↔ API contract
 
-| Function | Input | Output |
-|---|---|---|
-| `candlestick_chart(bars, channel, bars_shown=120)` | `list[Bar]`, optional `Channel` | candles + solid midline + dashed ±2σ bands + gridlines |
-| `z_gauge(z)` | the current z-score | a −3σ…+3σ strip with SNIPER / caution / momentum zones tinted |
-
-### 5.2 HTML dashboard (`dashboard.py`)
-
-`create_dashboard_blueprint(service)` mirrors the JSON API factory: the
-blueprint is bound to an injected service and owns its own template
-folder (`stocks/templates/`).  Routes:
-
-| Route | Purpose |
+| Dashboard widget (Vue component) | JSON endpoint |
 |---|---|
-| `GET /stocks` | full dashboard: symbol dropdown, chart + gauge for the selected symbol, scan table, breadth, stress |
-| `GET /stocks/chart/<symbol>.svg` | the candlestick chart standalone, `image/svg+xml`; 404 on unknown symbols |
+| Symbol dropdown (`App.vue`) | `GET /api/stocks/symbols` |
+| Candlestick chart + channel overlay (`PriceChart.vue`) | `GET /api/stocks/history/<symbol>?days=200` |
+| Z-score gauge (`ZGauge.vue`) | z-score from the scan response |
+| Scan table | `GET /api/stocks/scan` |
+| Breadth panel | `GET /api/stocks/breadth` |
+| Stress panel | `GET /api/stocks/stress` (GET = provider-backed global reading; POST = explicit component blend) |
 
-The page reuses exactly the service methods the API exposes — the
-presentation layer adds *no* analysis logic.  Symbol switching is a
-plain form GET (`?symbol=TCS`), so the dashboard works without
-JavaScript; `history_for()` was added to the service as a thin public
-read-only facade so the dashboard never reaches into the provider.
+`GET /api/stocks/history/<symbol>` returns exactly the trailing
+`channel_window` candles the analysis fits over, so the frontend's
+channel overlay (`slope * i + intercept`) aligns index-for-index with
+the backend's fit with zero duplicated math.  `service.history_for()`
+is the thin public read-only facade behind it.
 
 ### 5.3 Kite-shaped mock data (`KiteMockProvider`, `mock_data/`)
 
@@ -278,8 +273,7 @@ dashboard's summary panels run fully offline.  The web app's
 | `tests/test_service.py` | end-to-end with `MockMarketDataProvider`: scripted V-reversal fires `SNIPER_PIVOT`, short history → `None`, dead symbols skipped, breadth & stress roll-ups, factory |
 | `tests/test_api.py` | every endpoint's 200/400/404 paths, plus regression tests proving the original item-sorting API is untouched |
 | `tests/test_auth.py` | checksum signing, token exchange and `.env` loading against a fake transport |
-| `tests/test_charting.py` | SVG structure: candle counts, dashed ±2σ bands, empty-input cases, gauge zones |
-| `tests/test_dashboard.py` | `/stocks` 200 + sections, symbol selection & fallback, chart route + 404, provider-error page, app-factory wiring |
+| `tests/test_dashboard.py` | static build serving (index + hashed assets, 503 on missing build) and the charting feed `GET /api/stocks/history/…` (candle shape, windowing, 404), global-stress GET |
 
 The mock provider is configured with plain callables, so each test states
 its market scenario directly (`history_factory=…, quotes_factory=…`) — no
@@ -288,14 +282,15 @@ its market scenario directly (`history_factory=…, quotes_factory=…`) — no
 ## 8. Running it
 
 ```bash
-uv run pytest                                   # 98 tests, fully mocked
-uv run analyzer-web                             # web app; dashboard at /stocks (kite-mock provider)
+uv run pytest                                   # 84 tests, fully mocked
+uv run analyzer-web                             # web app; Vue dashboard at /stocks (kite-mock provider)
+cd frontend && npm run dev                      # frontend hot-reload dev server (proxies /api to :5000)
 ANALYZER_STOCK_PROVIDER=mock uv run analyzer-web       # small synthetic fake
 ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web   # real third-party data (needs `uv add yfinance`)
 
 # dashboard
 open http://127.0.0.1:5000/stocks
-curl -s http://127.0.0.1:5000/stocks/chart/TCS.svg | head -c 200
+curl -s http://127.0.0.1:5000/api/stocks/history/TCS | python3 -m json.tool | head
 
 # JSON API
 curl -s http://127.0.0.1:5000/api/stocks/scan | python3 -m json.tool

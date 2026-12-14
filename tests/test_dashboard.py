@@ -1,121 +1,112 @@
-"""Tests for the HTML dashboard blueprint.
+"""Tests for the static-serving dashboard blueprint and the APIs it consumes.
 
-Every test runs against a fresh Flask app wired to the ``kite-mock``
-provider (the committed, Kite-API-shaped mock files) — no network, no
-browser.
+The frontend is a Vue 3 + Vite build in ``stocks/static/dashboard/``;
+Flask only serves it and the JSON API.  These tests verify the serving
+routes and the history/stress endpoints the frontend calls — the Vue
+app itself is exercised by ``npm run build`` (compile-time) and would be
+covered by browser tests out of scope here.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from analyzer.app import _create_app
-from analyzer.stocks.dashboard import create_dashboard_blueprint
-from analyzer.stocks.service import create_analysis_service
+from analyzer.stocks.dashboard import _DASHBOARD_DIR, create_dashboard_blueprint
 
 
-@pytest.fixture(name="kite_client")
-def fixture_kite_client():
-    """A test client bound to a dashboard wired to the kite-mock provider."""
-    app = _make_dashboard_app()
+@pytest.fixture(name="client")
+def fixture_client():
+    """Test client for the real app factory (default kite-mock provider)."""
+    app = _create_app()
     app.config["TESTING"] = True
     return app.test_client()
 
 
-def _make_dashboard_app():
-    """Build a minimal Flask app with only the dashboard blueprint."""
-    from flask import Flask
+class TestDashboardServing:
+    """``GET /stocks`` serves the compiled Vue build."""
 
-    application = Flask(__name__)
-    service = create_analysis_service("kite-mock")
-    application.register_blueprint(create_dashboard_blueprint(service))
-    return application
-
-
-class TestDashboardPage:
-    """The ``GET /stocks`` HTML page."""
-
-    def test_returns_200_html(self, kite_client) -> None:
-        response = kite_client.get("/stocks")
+    def test_serves_built_index_html(self, client) -> None:
+        response = client.get("/stocks")
         assert response.status_code == 200
         assert "text/html" in response.mimetype
 
-    def test_lists_all_provider_symbols(self, kite_client) -> None:
-        html = kite_client.get("/stocks").get_data(as_text=True)
-        for symbol in ("TCS", "INFY", "ITC", "RELIANCE", "HDFCBANK", "SBIN"):
-            assert symbol in html, f"symbol {symbol} missing from dropdown"
+    def test_index_references_hashed_assets(self, client) -> None:
+        html = client.get("/stocks").get_data(as_text=True)
+        assert "/stocks/assets/index-" in html, "Vite asset URLs present"
 
-    def test_renders_chart_and_gauge_svg(self, kite_client) -> None:
-        html = kite_client.get("/stocks").get_data(as_text=True)
-        assert "<svg" in html, "candlestick chart embedded"
-        assert "polyline" in html, "channel bands embedded"
+    def test_bundled_assets_are_served(self, client) -> None:
+        html = client.get("/stocks").get_data(as_text=True)
+        assets = [
+            token.split('"')[0]
+            for token in html.split('="/stocks/assets/')[1:]
+        ] + [
+            token.split('"')[0]
+            for token in html.split('"/stocks/assets/')[1:]
+        ]
+        assert assets, "at least one bundled asset referenced"
+        for path in {f"/stocks/assets/{a}" for a in assets}:
+            response = client.get(path)
+            assert response.status_code == 200, path
 
-    def test_renders_scan_table_with_signals(self, kite_client) -> None:
-        html = kite_client.get("/stocks").get_data(as_text=True)
-        assert "Universe scan" in html
-        assert "SNIPER_PIVOT" in html or "MOMENTUM" in html, "signal chips present"
-
-    def test_renders_breadth_and_stress_panels(self, kite_client) -> None:
-        html = kite_client.get("/stocks").get_data(as_text=True)
-        assert "Market breadth" in html
-        assert "Macro stress" in html
-
-    def test_symbol_query_selects_symbol(self, kite_client) -> None:
-        html = kite_client.get("/stocks?symbol=INFY").get_data(as_text=True)
-        assert 'value="INFY" selected' in html
-
-    def test_unknown_symbol_falls_back_to_first(self, kite_client) -> None:
-        response = kite_client.get("/stocks?symbol=NOT_A_SYMBOL")
-        assert response.status_code == 200, "graceful fallback, not a crash"
-
-    def test_provider_error_renders_message(self, monkeypatch) -> None:
-        from analyzer.stocks.providers import MockMarketDataProvider, ProviderError
-
-        class Broken(MockMarketDataProvider):
-            def available_symbols(self) -> list[str]:
-                raise ProviderError("boom")
-
+    def test_missing_build_returns_503(self, monkeypatch, tmp_path: Path) -> None:
         from flask import Flask
 
+        monkeypatch.setattr(
+            "analyzer.stocks.dashboard._DASHBOARD_DIR", tmp_path / "absent"
+        )
         app = Flask(__name__)
-        service = create_analysis_service("kite-mock")
-        service._provider = Broken(symbols=[])
-        app.register_blueprint(create_dashboard_blueprint(service))
-        app.config["TESTING"] = True
-        html = app.test_client().get("/stocks").get_data(as_text=True)
-        assert "boom" in html
+        app.register_blueprint(create_dashboard_blueprint())
+        response = app.test_client().get("/stocks")
+        assert response.status_code == 503
+        assert "npm run build" in response.get_json()["error"]
 
 
-class TestChartRoute:
-    """The ``GET /stocks/chart/<symbol>.svg`` image route."""
+class TestHistoryApi:
+    """``GET /api/stocks/history/<symbol>`` — the charting feed."""
 
-    def test_serves_svg_for_known_symbol(self, kite_client) -> None:
-        response = kite_client.get("/stocks/chart/TCS.svg")
+    def test_returns_candles_for_known_symbol(self, client) -> None:
+        response = client.get("/api/stocks/history/TCS")
         assert response.status_code == 200
-        assert response.mimetype == "image/svg+xml"
-        assert b"<svg" in response.data
-        assert b"polyline" in response.data
+        body = response.get_json()
+        assert body["symbol"] == "TCS"
+        assert len(body["candles"]) == 200, "default = channel window"
+        first = body["candles"][0]
+        assert set(first) == {"date", "open", "high", "low", "close", "volume"}
+        # oldest-first, ISO dates
+        dates = [c["date"] for c in body["candles"]]
+        assert dates == sorted(dates)
 
-    def test_unknown_symbol_404(self, kite_client) -> None:
-        response = kite_client.get("/stocks/chart/NOPE.svg")
+    def test_days_query_limits_candles(self, client) -> None:
+        body = client.get("/api/stocks/history/TCS?days=50").get_json()
+        assert len(body["candles"]) == 50
+        # the LAST candles match the tail of the full window
+        full = client.get("/api/stocks/history/TCS").get_json()["candles"]
+        assert body["candles"][-1] == full[-1]
+
+    def test_unknown_symbol_404(self, client) -> None:
+        response = client.get("/api/stocks/history/NOPE")
         assert response.status_code == 404
+        assert "error" in response.get_json()
+
+
+class TestGlobalStressApi:
+    """``GET /api/stocks/stress`` — provider-backed stress reading."""
+
+    def test_returns_stress_metrics(self, client) -> None:
+        response = client.get("/api/stocks/stress")
+        assert response.status_code == 200
+        stress = response.get_json()["stress"]
+        assert "score" in stress and "components" in stress
 
 
 class TestAppFactoryIntegration:
-    """The real app factory wires the dashboard by default."""
+    """The real app factory serves both API and dashboard."""
 
-    def test_default_provider_is_kite_mock_and_dashboard_registered(self, monkeypatch) -> None:
+    def test_default_provider_is_kite_mock(self, monkeypatch) -> None:
         monkeypatch.delenv("ANALYZER_STOCK_PROVIDER", raising=False)
         client = _create_app().test_client()
-        response = client.get("/stocks")
-        assert response.status_code == 200
-        assert "TCS" in response.get_data(as_text=True)
-
-    def test_env_provider_override(self, monkeypatch) -> None:
-        monkeypatch.setenv("ANALYZER_STOCK_PROVIDER", "mock")
-        client = _create_app().test_client()
-        response = client.get("/stocks")
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        for symbol in ("ALPHA", "BETA"):
-            assert symbol in html, "mock-provider universe served"
+        symbols = client.get("/api/stocks/symbols").get_json()["symbols"]
+        assert "TCS" in symbols

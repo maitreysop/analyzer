@@ -1,115 +1,61 @@
-"""Server-rendered HTML dashboard for the stock-analysis service.
+"""Static-asset blueprint serving the built Vue dashboard.
 
-The dashboard follows the same factory pattern as the JSON API in
-:mod:`analyzer.stocks.api`: :func:`create_dashboard_blueprint` receives
-the :class:`~analyzer.stocks.service.StockAnalysisService` to expose and
-returns a :class:`flask.Blueprint`.  All rendering is server-side —
-charts are pre-rendered SVG strings from
-:mod:`analyzer.stocks.charting`, so the page needs no JavaScript, no
-CDN and no build step.
+The frontend lives in ``frontend/`` (Vue 3 + Vite + lightweight-charts)
+and is compiled by ``npm run build`` into
+``stocks/static/dashboard/``.  This blueprint only serves that build —
+**all dashboard data flows through the JSON API in
+:mod:`analyzer.stocks.api`**, keeping the Flask backend API-only.
 
 Routes:
-    GET /stocks                  the dashboard page
-    GET /stocks/chart/<sym>.svg  the candlestick chart for one symbol
+    GET /stocks           the built single-page dashboard
+    GET /stocks/assets/…  hashed JS/CSS bundles from the Vite build
 
-The chart route exists separately (with a ``.svg`` extension) so the
-browser can request the image on its own — useful for tests, curl and
-embedding the chart elsewhere.
+Run ``cd frontend && npm install && npm run build`` after changing the
+frontend; Flask never needs Node at request time.
 """
 
 from __future__ import annotations
 
-from flask import Blueprint, Response, abort, render_template, request
+from pathlib import Path
 
-from analyzer.stocks.charting import candlestick_chart, z_gauge
-from analyzer.stocks.indicators import fit_channel
-from analyzer.stocks.providers import ProviderError
-from analyzer.stocks.service import StockAnalysisService
+from flask import Blueprint, send_from_directory
+
+#: built frontend, relative to this file
+_DASHBOARD_DIR = Path(__file__).parent / "static" / "dashboard"
 
 
-def create_dashboard_blueprint(service: StockAnalysisService) -> Blueprint:
-    """Build the HTML dashboard blueprint bound to ``service``.
-
-    Args:
-        service: the analysis facade whose data the pages render.
+def create_dashboard_blueprint() -> Blueprint:
+    """Build the blueprint that serves the compiled Vue dashboard.
 
     Returns:
-        A :class:`flask.Blueprint` named ``stocks_dashboard`` with its
-        own template folder (``templates/`` next to this module).
+        A :class:`flask.Blueprint` named ``stocks_dashboard``.  If the
+        frontend has not been built yet, ``GET /stocks`` returns 503
+        with a hint instead of a confusing 404.
     """
     bp = Blueprint(
         "stocks_dashboard",
         __name__,
-        template_folder="templates",
+        static_folder="static/dashboard",
+        static_url_path="/stocks",
     )
 
     @bp.get("/stocks")
-    def dashboard() -> str:
-        """Render the dashboard page.
-
-        Query args:
-            symbol: which ticker to chart; defaults to the first symbol
-                in the provider's universe.  Unknown symbols abort with
-                404.
+    def dashboard() -> object:
+        """Serve the built single-page dashboard.
 
         Returns:
-            The rendered HTML page.  Provider failures surface as a
-            plain error message in the page body rather than a stack
-            trace.
+            The compiled ``index.html``, or a 503 JSON error when the
+            frontend build output is missing.
         """
-        try:
-            symbols = service.provider_symbols()
-            stress = service.global_stress()
-            scan = service.scan(stress=stress.score)
-            breadth = service.market_breadth()
-
-            requested = request.args.get("symbol")
-            selected = requested if requested in symbols else (symbols[0] if symbols else None)
-
-            chart_svg = ""
-            gauge_svg = ""
-            analysis = None
-            if selected:
-                analysis = service.analyze_symbol(selected, stress=stress.score)
-                bars = service.history_for(selected)
-                channel = fit_channel([b.close for b in bars])
-                chart_svg = candlestick_chart(bars, channel)
-                if analysis.z_score is not None:
-                    gauge_svg = z_gauge(analysis.z_score)
-        except ProviderError as exc:
-            return render_template("stocks.html", error=str(exc))
-
-        return render_template(
-            "stocks.html",
-            symbols=symbols,
-            selected=selected,
-            chart_svg=chart_svg,
-            gauge_svg=gauge_svg,
-            analysis=analysis,
-            scan=scan,
-            breadth=breadth,
-            stress=stress,
-        )
-
-    @bp.get("/stocks/chart/<symbol>.svg")
-    def chart(symbol: str) -> Response:
-        """Serve the candlestick chart for one symbol as ``image/svg+xml``.
-
-        Args:
-            symbol: the ticker, taken from the URL (``NSE:TCS`` ->
-                ``/stocks/chart/NSE%3ATCS.svg``).
-
-        Returns:
-            An SVG response.
-
-        Raises:
-            404: when the symbol is unknown (``ProviderError``).
-        """
-        try:
-            bars = service.history_for(symbol)
-            channel = fit_channel([b.close for b in bars])
-        except ProviderError:
-            abort(404, description=f"unknown symbol: {symbol}")
-        return Response(candlestick_chart(bars, channel), mimetype="image/svg+xml")
+        index = _DASHBOARD_DIR / "index.html"
+        if not index.is_file():
+            return (
+                {
+                    "error": "dashboard frontend not built; "
+                    "run: cd frontend && npm install && npm run build"
+                },
+                503,
+            )
+        return send_from_directory(_DASHBOARD_DIR, "index.html")
 
     return bp

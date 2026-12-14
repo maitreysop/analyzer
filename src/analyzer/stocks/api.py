@@ -10,7 +10,9 @@ Endpoints (all JSON):
     GET  /api/stocks/scan      analyse every symbol (``?stress=`` optional)
     POST /api/stocks/analyze   analyse one symbol: ``{"symbol": "...", "stress": 0.0}``
     GET  /api/stocks/breadth   advances/declines across the universe
+    GET  /api/stocks/stress    provider's global macro-stress reading
     POST /api/stocks/stress    blend component z-scores into a stress score
+    GET  /api/stocks/history/… raw OHLCV candles for one symbol (charting)
 
 Errors follow the app convention: ``{"error": "<message>"}`` with a
 400/500 status.
@@ -108,6 +110,60 @@ def create_stocks_blueprint(service: StockAnalysisService) -> Blueprint:
         except ProviderError as exc:
             return jsonify(error=str(exc)), 500
         return {"breadth": breadth.as_dict()}, 200
+
+    @bp.get("/api/stocks/stress")
+    def api_stress_global() -> tuple[dict[str, object], int]:
+        """Return the provider's current global macro-stress reading.
+
+        Uses the service's configured stress source (the provider's
+        component z-scores when available, zeros otherwise).
+
+        Returns:
+            ``{"stress": {...}}`` with 200, or ``{"error": ...}`` with
+            500 when the stress source fails.
+        """
+        try:
+            metrics = service.global_stress()
+        except ProviderError as exc:
+            return jsonify(error=str(exc)), 500
+        return {"stress": metrics.as_dict()}, 200
+
+    @bp.get("/api/stocks/history/<path:symbol>")
+    def api_history(symbol: str) -> tuple[dict[str, object], int]:
+        """Return raw OHLCV candles for one symbol (for charting).
+
+        Args (URL):
+            symbol: the ticker, e.g. ``TCS``.
+
+        Query args:
+            days: optional number of trailing candles (default: the
+                service's channel window).
+
+        Returns:
+            ``{"symbol": ..., "candles": [{"date", "open", "high",
+            "low", "close", "volume"}, ...]}`` oldest-first, or
+            ``{"error": ...}`` with 404 (unknown symbol) / 500.
+        """
+        try:
+            bars = service.history_for(
+                symbol, days=request.args.get("days", type=int) or None
+            )
+        except ProviderError as exc:
+            return jsonify(error=str(exc)), 404
+        return {
+            "symbol": symbol,
+            "candles": [
+                {
+                    "date": b.day.isoformat(),
+                    "open": b.open,
+                    "high": b.high,
+                    "low": b.low,
+                    "close": b.close,
+                    "volume": b.volume,
+                }
+                for b in bars
+            ],
+        }, 200
 
     @bp.post("/api/stocks/stress")
     def api_stress() -> tuple[dict[str, object], int]:

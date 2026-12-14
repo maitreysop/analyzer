@@ -4,6 +4,11 @@ __pycache__/
 .pytest_cache/
 dist/
 
+# Frontend build tooling — sources are committed, build output is too
+# (so `uv run analyzer-web` needs no Node at runtime); node_modules is not.
+frontend/node_modules/
+node_modules/
+
 # Secrets — never commit
 .env
 .env.local
