@@ -2,7 +2,7 @@
 
 **Module:** `src/analyzer/stocks/` (sub-package of `analyzer`)
 **Source material:** `src/analyzer/crude.txt` — a 1,485-line monolithic NIFTY-500 live-trading bot
-**Status:** integrated; the item-sorting API is unchanged and all 59 tests pass.
+**Status:** integrated; the sample sorter was removed; the stocks app is the whole product.
 
 ---
 
@@ -282,7 +282,7 @@ zeros — the stress gate stays open unless a dedicated source exists.
 | *Readability counts.* | Named constants (`PIVOT_Z_THRESHOLD = -1.5`) over magic numbers; module docstrings narrate intent. |
 | *Errors should never pass silently.* | The crude bot's `except Exception: pass` became `ProviderError` — typed, loud, and handled once at the API boundary. |
 | *Unless explicitly silenced.* | The single deliberate swallow is `analyze_many` skipping dead symbols — documented, and mirrors the crude scanner's per-symbol resilience. |
-| *Namespaces are one honking great idea.* | `analyzer.stocks.*` — nothing leaks into the item-sorting package. |
+| *Namespaces are one honking great idea.* | `analyzer.stocks.*` — the web layer stays out of the analysis core. |
 | *If the implementation is hard to explain, it's a bad idea.* | The whole pipeline is one diagram (§3) and one data-flow line. |
 | *Special cases aren't special enough to break the rules.* | Mock and real providers obey the same ABC; tests need no special paths. |
 
@@ -294,7 +294,7 @@ zeros — the stress gate stays open unless a dedicated source exists.
 | `tests/test_signals.py` | every strategy's fire/no-fire boundary, engine priority, stress gate |
 | `tests/test_market.py` | breadth classification, health thresholds, weighted stress blend, halt/pause flags |
 | `tests/test_service.py` | end-to-end with `MockMarketDataProvider`: scripted V-reversal fires `SNIPER_PIVOT`, short history → `None`, dead symbols skipped, breadth & stress roll-ups, factory |
-| `tests/test_api.py` | every endpoint's 200/400/404 paths, plus regression tests proving the original item-sorting API is untouched |
+| `tests/test_api.py` | every endpoint's 200/400/404 paths, plus app-level health endpoint |
 | `tests/test_auth.py` | checksum signing, token exchange and `.env` loading against a fake transport |
 | `tests/test_kite_provider.py` | live `KiteProvider` against a scripted transport: quote parsing, instrument-token resolution, today-candle drop, windowing, error paths, neutral stress gate |
 | `tests/test_dashboard.py` | static build serving (index + hashed assets, 503 on missing build) and the charting feed `GET /api/stocks/history/…` (candle shape, windowing, 404), global-stress GET |
@@ -307,7 +307,7 @@ its market scenario directly (`history_factory=…, quotes_factory=…`) — no
 
 ```bash
 uv run pytest                                   # 84 tests, fully mocked
-uv run analyzer-web                             # web app; Vue dashboard at /stocks (kite-mock provider)
+uv run analyzer-web                             # web app; Vue dashboard at / (kite-mock provider)
 cd frontend && npm run dev                      # frontend hot-reload dev server (proxies /api to :5000)
 ANALYZER_STOCK_PROVIDER=mock uv run analyzer-web       # small synthetic fake
 ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web   # real third-party data (needs `uv add yfinance`)

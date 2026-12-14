@@ -26,28 +26,28 @@ def fixture_client():
 
 
 class TestDashboardServing:
-    """``GET /stocks`` serves the compiled Vue build."""
+    """``GET /`` serves the compiled Vue build."""
 
     def test_serves_built_index_html(self, client) -> None:
-        response = client.get("/stocks")
+        response = client.get("/")
         assert response.status_code == 200
         assert "text/html" in response.mimetype
 
     def test_index_references_hashed_assets(self, client) -> None:
-        html = client.get("/stocks").get_data(as_text=True)
-        assert "/stocks/assets/index-" in html, "Vite asset URLs present"
+        html = client.get("/").get_data(as_text=True)
+        assert "/assets/index-" in html, "Vite asset URLs present"
 
     def test_bundled_assets_are_served(self, client) -> None:
-        html = client.get("/stocks").get_data(as_text=True)
+        html = client.get("/").get_data(as_text=True)
         assets = [
             token.split('"')[0]
-            for token in html.split('="/stocks/assets/')[1:]
+            for token in html.split('="/assets/')[1:]
         ] + [
             token.split('"')[0]
-            for token in html.split('"/stocks/assets/')[1:]
+            for token in html.split('"/assets/')[1:]
         ]
         assert assets, "at least one bundled asset referenced"
-        for path in {f"/stocks/assets/{a}" for a in assets}:
+        for path in {f"/assets/{a}" for a in assets}:
             response = client.get(path)
             assert response.status_code == 200, path
 
@@ -59,7 +59,7 @@ class TestDashboardServing:
         )
         app = Flask(__name__)
         app.register_blueprint(create_dashboard_blueprint())
-        response = app.test_client().get("/stocks")
+        response = app.test_client().get("/")
         assert response.status_code == 503
         assert "npm run build" in response.get_json()["error"]
 

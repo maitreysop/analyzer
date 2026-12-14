@@ -1,7 +1,7 @@
 [project]
 name = "analyzer"
 version = "0.1.0"
-description = "Utilities for sorting and analysing weighted items."
+description = "Stock analysis: Kite Connect market data, signal strategies, Vue dashboard."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -17,7 +17,6 @@ dependencies = [
 # dependencies = ["requests>=2.32"]
 
 [project.scripts]
-analyzer = "analyzer:main"
 analyzer-web = "analyzer.app:main"
 analyzer-kite-login = "analyzer.stocks.auth:main"
 

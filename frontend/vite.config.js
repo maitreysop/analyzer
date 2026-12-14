@@ -6,7 +6,7 @@ import vue from "@vitejs/plugin-vue";
 
 export default defineConfig({
   plugins: [vue()],
-  base: "/stocks/",
+  base: "/",
   build: {
     // land inside the Flask blueprint's static folder
     outDir: "../src/analyzer/stocks/static/dashboard",

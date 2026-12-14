@@ -1,27 +1,9 @@
-"""analyzer: utilities for sorting and analysing weighted items.
+"""analyzer: stock analysis web app.
 
-The core logic lives in :mod:`analyzer.analyser`; the names are
-re-exported here so `from analyzer import sort_by_weight` keeps
-working.
+The domain logic lives in :mod:`analyzer.stocks` (regression-channel
+z-scores, signal strategies, market breadth/stress) with a Vue
+dashboard and JSON API in :mod:`analyzer.app`.  Run the web app with
+``uv run analyzer-web``.
 """
 
-from .analyser import get_heaviest, sort_by_weight
-
-__all__ = ["sort_by_weight", "get_heaviest"]
-
-
-def main() -> None:
-    """Demo entry point: sort a small sample dataset and print the result."""
-    data = [
-        {"name": "apple", "weight": "150"},
-        {"name": "grape", "weight": "5"},
-        {"name": "melon", "weight": "1200.5"},
-        {"name": "pumpkin", "weight": 1200.5},
-    ]
-    print(sort_by_weight(data))
-    print(get_heaviest(data))
-
-
-if __name__ == "__main__":
-    main()
-    print("\n\nDemo finished.")
+__all__: list[str] = []

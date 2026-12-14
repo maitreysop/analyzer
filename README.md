@@ -1,140 +1,25 @@
 # analyzer
 
-This is a sample project.
+Stock analysis app: market data via [Kite Connect](https://kite.trade)
+(or committed mock data), regression-channel z-scores, signal
+strategies, market breadth and macro stress — with a Vue dashboard and
+a JSON API.
 
 ## Quick start
 
 From the project root:
 
 ```bash
-uv sync                      # one-time: create .venv and install everything
-uv run analyzer-web   # start the web app + API
+uv sync              # one-time: create .venv and install everything
+uv run analyzer-web  # start the web app + API
 ```
 
-Then open **http://127.0.0.1:5000** in your browser. Stop the server with
-`Ctrl+C`.
+Then open **http://127.0.0.1:5000/** in your browser. Stop the server
+with `Ctrl+C`.
 
-To try the API without the browser, in another terminal:
+## The dashboard
 
-```bash
-curl -s -X POST http://127.0.0.1:5000/api/heaviest \
-  -H 'Content-Type: application/json' \
-  -d '{"items": [{"name": "apple", "weight": "150"}, {"name": "grape", "weight": "5"}]}'
-# {"heaviest":[{"name":"apple","weight":"150"}]}
-```
-
-## Description
-
-Utilities for sorting and analysing weighted items. Weights may be numbers
-(`1200.5`) or numeric strings (`"1200.5"`); they are compared as floats.
-
-- `sort_by_weight(items, reverse=False)` — return a **new** list of
-  `{'name': ..., 'weight': ...}` dicts sorted by weight.
-  - Raises `TypeError` if `items` is not a list.
-  - Raises `ValueError` if an item is missing `weight` or has a
-    non-numeric weight.
-- `get_heaviest(items)` — return all items that share the **highest**
-  weight, ties included. Returns `[]` for an empty list.
-
-## Installation
-
-Requires [uv](https://docs.astral.sh/uv/). From the project root:
-
-```bash
-uv sync
-```
-
-This creates a virtual environment at `.venv/`, installs the package
-(editably) and the dev dependencies, and locks them in `uv.lock`.
-
-## Usage
-
-### Command line
-
-```bash
-uv run analyzer
-```
-
-Prints a small demo dataset sorted by weight, plus the heaviest item(s).
-
-### As a library
-
-```python
-from analyzer import sort_by_weight, get_heaviest
-
-data = [
-    {"name": "apple", "weight": "150"},
-    {"name": "grape", "weight": "5"},
-]
-
-sort_by_weight(data)
-# [{'name': 'grape', 'weight': '5'}, {'name': 'apple', 'weight': '150'}]
-
-get_heaviest(data)
-# [{'name': 'apple', 'weight': '150'}]
-```
-
-### Web app & JSON API
-
-```bash
-uv run analyzer-web
-```
-
-Serves a web frontend at http://127.0.0.1:5000 (paste a JSON array of items,
-sort them ascending/descending, or highlight the heaviest) and a JSON API.
-
-#### API
-
-All endpoints accept and return JSON. Errors come back as
-`{"error": "<message>"}` with status `400` (bad request), `404` or `405`.
-
-| Endpoint | Method | Body | Response |
-|---|---|---|---|
-| `/api/sort` | `POST` | `{"items": [...], "reverse": false}` | `{"sorted": [...]}` |
-| `/api/heaviest` | `POST` | `{"items": [...]}` | `{"heaviest": [...]}` |
-| `/api/health` | `GET` | — | `{"status": "ok"}` |
-
-Example:
-
-```bash
-curl -s -X POST http://127.0.0.1:5000/api/heaviest \
-  -H 'Content-Type: application/json' \
-  -d '{"items": [{"name": "apple", "weight": "150"}, {"name": "grape", "weight": "5"}]}'
-# {"heaviest":[{"name":"apple","weight":"150"}]}
-```
-
-`items` must be a list of `{...}` objects, each with a (numeric or numeric
-string) `weight`. A missing or non-numeric weight returns `400`.
-
-## Stock analysis
-
-The `analyzer.stocks` sub-package ports the analysis core of a crude
-NIFTY-500 trading bot (see
-[`docs/crude_bot_reference.txt`](docs/crude_bot_reference.txt)) as a clean,
-fully tested library: regression-channel z-scores, three signal strategies
-(SNIPER_PIVOT / SNIPER / MOMENTUM), market breadth and macro stress.
-Design rationale and patterns: [`docs/stock-analysis-design.md`](docs/stock-analysis-design.md).
-
-```bash
-uv run analyzer-web   # stocks API served alongside the item-sorting API
-```
-
-| Endpoint | Method | Body / query | Response |
-|---|---|---|---|
-| `/api/stocks/symbols` | GET | — | `{"symbols": [...]}` |
-| `/api/stocks/scan` | GET | `?stress=0.0` (optional) | `{"analyses": [...]}` |
-| `/api/stocks/analyze` | POST | `{"symbol": "...", "stress": 0.0}` | `{"analysis": {...}}` |
-| `/api/stocks/breadth` | GET | — | `{"breadth": {...}}` |
-| `/api/stocks/stress` | POST | `{"vix": 1.2, "brent": -0.4}` | `{"stress": {...}}` |
-
-By default the API runs on the committed **kite-mock provider** (see
-[Dashboard](#dashboard)); the `mock` provider is a smaller synthetic
-fake, and for real third-party data: `uv add yfinance`, then
-`ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web`.
-
-## Dashboard
-
-The stock dashboard is a **Vue 3 + Vite** single-page app (with
+A **Vue 3 + Vite** single-page app (with
 [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/)
 for candlesticks) that talks to the analyzer JSON API — the Flask
 backend is **API-only**. It shows:
@@ -147,15 +32,7 @@ backend is **API-only**. It shows:
 - **market breadth** (advances / declines / A-D ratio, health verdict);
 - **macro stress** (composite score, halt/pause verdict, components).
 
-### Running it
-
-The compiled build is committed, so the app runs with Python only:
-
-```bash
-uv run analyzer-web
-# then open http://127.0.0.1:5000/stocks
-```
-
+The compiled build is committed, so the app runs with Python only.
 To modify the frontend you need Node ≥ 20:
 
 ```bash
@@ -175,10 +52,31 @@ npm run build      # rebuild into src/analyzer/stocks/static/dashboard/
 | Breadth panel | `GET /api/stocks/breadth` |
 | Stress panel | `GET /api/stocks/stress` |
 
-### Mock data & the provider toggle
+## JSON API
 
-`ANALYZER_STOCK_PROVIDER` (in `.env` / the environment) selects the data
-source; it defaults to **mock**:
+All endpoints accept and return JSON. Errors come back as
+`{"error": "<message>"}`.
+
+| Endpoint | Method | Body / query | Response |
+|---|---|---|---|
+| `/api/stocks/symbols` | GET | — | `{"symbols": [...]}` |
+| `/api/stocks/scan` | GET | `?stress=0.0` (optional) | `{"analyses": [...]}` |
+| `/api/stocks/analyze` | POST | `{"symbol": "...", "stress": 0.0}` | `{"analysis": {...}}` |
+| `/api/stocks/breadth` | GET | — | `{"breadth": {...}}` |
+| `/api/stocks/stress` | GET | — | `{"stress": {...}}` (global reading) |
+| `/api/stocks/stress` | POST | `{"vix": 1.2, "brent": -0.4}` | `{"stress": {...}}` (blend components) |
+| `/api/stocks/history/<symbol>` | GET | `?days=200` (optional) | `{"symbol": "...", "candles": [...]}` |
+
+Example:
+
+```bash
+curl -s http://127.0.0.1:5000/api/stocks/scan | python3 -m json.tool
+```
+
+## Data sources (mock vs live)
+
+`ANALYZER_STOCK_PROVIDER` (in `.env` / the environment) selects the
+data source; it defaults to **mock**:
 
 | Value | Data source |
 |---|---|
@@ -189,9 +87,9 @@ source; it defaults to **mock**:
 
 With `kite`, the universe comes from `KITE_SYMBOLS` (comma-separated,
 defaults to `TCS,INFY,ITC,RELIANCE,HDFCBANK,SBIN`). The mock files are
-payload-shaped exactly like the real Kite responses (`/quote`, historical
-candle arrays, macro z-scores) for six NSE symbols over ~260 sessions,
-generated deterministically by
+payload-shaped exactly like the real Kite responses (`/quote`,
+historical candle arrays, macro z-scores) for six NSE symbols over
+~260 sessions, generated deterministically by
 [`scripts/generate_mock_kite_data.py`](scripts/generate_mock_kite_data.py)
 (seed 42, per-symbol price scripts tuned so specific signals fire):
 
@@ -199,10 +97,10 @@ generated deterministically by
 uv run python scripts/generate_mock_kite_data.py   # regenerate the fixtures
 ```
 
-## Zerodha Kite authentication
+## Kite authentication
 
-Stock data can come from [Kite Connect](https://kite.trade). Credentials
-live in a git-ignored `.env` — copy the sample and fill in your values:
+Credentials live in a git-ignored `.env` — copy the sample and fill in
+your values:
 
 ```bash
 cp .env.sample .env    # then edit KITE_API_KEY / KITE_API_SECRET
@@ -228,14 +126,15 @@ session.access_token                                      # day's token
 
 ## Development
 
-Setting up on **Windows**? Follow the step-by-step guide:
-[`docs/development-windows.md`](docs/development-windows.md) — toolchain
-(Git, Python, pip, uv), running the web app, and testing the API with HTTPie.
-
 ```bash
 uv add <package>          # add a runtime dependency
 uv add --dev <package>    # add a dev dependency
-uv run pytest             # run tests (dev group)
+uv run pytest             # run tests (all offline, fully mocked)
 uv build                  # build a wheel/sdist into dist/
-uv publish                # publish to PyPI
 ```
+
+Design rationale and patterns for the stocks package:
+[`docs/stock-analysis-design.md`](docs/stock-analysis-design.md).
+
+Setting up on **Windows**? Follow the step-by-step guide:
+[`docs/development-windows.md`](docs/development-windows.md).

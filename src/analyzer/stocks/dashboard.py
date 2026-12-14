@@ -7,8 +7,8 @@ and is compiled by ``npm run build`` into
 :mod:`analyzer.stocks.api`**, keeping the Flask backend API-only.
 
 Routes:
-    GET /stocks           the built single-page dashboard
-    GET /stocks/assets/…  hashed JS/CSS bundles from the Vite build
+    GET /            the built single-page dashboard (site root)
+    GET /assets/…    hashed JS/CSS bundles from the Vite build
 
 Run ``cd frontend && npm install && npm run build`` after changing the
 frontend; Flask never needs Node at request time.
@@ -28,18 +28,19 @@ def create_dashboard_blueprint() -> Blueprint:
     """Build the blueprint that serves the compiled Vue dashboard.
 
     Returns:
-        A :class:`flask.Blueprint` named ``stocks_dashboard``.  If the
-        frontend has not been built yet, ``GET /stocks`` returns 503
-        with a hint instead of a confusing 404.
+        A :class:`flask.Blueprint` named ``stocks_dashboard`` that
+        serves the dashboard at the site root.  If the frontend has
+        not been built yet, ``GET /`` returns 503 with a hint instead
+        of a confusing 404.
     """
     bp = Blueprint(
         "stocks_dashboard",
         __name__,
         static_folder="static/dashboard",
-        static_url_path="/stocks",
+        static_url_path="/",
     )
 
-    @bp.get("/stocks")
+    @bp.get("/")
     def dashboard() -> object:
         """Serve the built single-page dashboard.
 

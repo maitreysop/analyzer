@@ -36,7 +36,7 @@ def scripted_quote(symbol: str) -> Quote:
 
 @pytest.fixture()
 def stocks_client():
-    """Client for the real app: the pre-existing item-sorting endpoints."""
+    """Client for the real app: app-level endpoints."""
     flask_app.config["TESTING"] = True
     return flask_app.test_client()
 
@@ -65,18 +65,10 @@ def isolated_client():
 
 
 class TestExistingEndpoints:
-    """The pre-existing item-sorting API keeps working."""
+    """The app-level endpoints."""
 
     def test_health(self, stocks_client) -> None:
         assert stocks_client.get("/api/health").get_json() == {"status": "ok"}
-
-    def test_sort_still_works(self, stocks_client) -> None:
-        response = stocks_client.post(
-            "/api/sort",
-            json={"items": [{"name": "a", "weight": 2}, {"name": "b", "weight": 1}]},
-        )
-        assert response.status_code == 200
-        assert [i["name"] for i in response.get_json()["sorted"]] == ["b", "a"]
 
 
 class TestSymbolsEndpoint:
