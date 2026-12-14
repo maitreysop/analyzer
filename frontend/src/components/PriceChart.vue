@@ -56,6 +56,7 @@ onMounted(() => {
     layout: {
       background: { color: "#1c2a33" },
       textColor: "#90a4ae",
+      attributionLogo: false, // hide the TradingView logo watermark
     },
     grid: {
       vertLines: { color: "#263238" },
