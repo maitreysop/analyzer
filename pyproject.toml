@@ -10,6 +10,7 @@ authors = [
 ]
 dependencies = [
     "flask>=3.1.3",
+    "python-dotenv>=1.2.1",
 ]
 
 # The project is pure standard library today: add runtime deps here, e.g.
@@ -18,6 +19,7 @@ dependencies = [
 [project.scripts]
 analyzer = "analyzer:main"
 analyzer-web = "analyzer.app:main"
+analyzer-kite-login = "analyzer.stocks.auth:main"
 
 [dependency-groups]
 dev = [

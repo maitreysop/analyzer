@@ -131,6 +131,33 @@ By default the API runs on a deterministic **mock provider** (no network).
 For real third-party data: `uv add yfinance`, then
 `ANALYZER_STOCK_PROVIDER=yfinance uv run analyzer-web`.
 
+## Zerodha Kite authentication
+
+Stock data can come from [Kite Connect](https://kite.trade). Credentials
+live in a git-ignored `.env` — copy the sample and fill in your values:
+
+```bash
+cp .env.sample .env    # then edit KITE_API_KEY / KITE_API_SECRET
+```
+
+The access token is valid for one trading day; obtain it with the
+interactive login helper (opens the Kite login URL, asks for the
+`request_token` from the redirect, exchanges it via the signed checksum,
+and saves `KITE_ACCESS_TOKEN` into `.env`):
+
+```bash
+uv run analyzer-kite-login
+```
+
+```python
+from analyzer.stocks.auth import KiteAuthClient, load_kite_credentials
+
+client = KiteAuthClient(load_kite_credentials())
+print(client.login_url)                                   # open in browser
+session = client.exchange_request_token("<request_token>")
+session.access_token                                      # day's token
+```
+
 ## Development
 
 Setting up on **Windows**? Follow the step-by-step guide:

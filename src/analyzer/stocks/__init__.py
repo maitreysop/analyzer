@@ -20,6 +20,13 @@ Quick start::
         print(analysis.symbol, analysis.z_score, analysis.signal)
 """
 
+from analyzer.stocks.auth import (
+    KiteAuthClient,
+    KiteAuthError,
+    KiteCredentials,
+    KiteSession,
+    load_kite_credentials,
+)
 from analyzer.stocks.indicators import fit_channel, z_score
 from analyzer.stocks.market import (
     BreadthThresholds,
@@ -55,6 +62,10 @@ __all__ = [
     "Bar",
     "BreadthThresholds",
     "Channel",
+    "KiteAuthClient",
+    "KiteAuthError",
+    "KiteCredentials",
+    "KiteSession",
     "MarketBreadth",
     "MarketBreadthCalculator",
     "MarketDataProvider",

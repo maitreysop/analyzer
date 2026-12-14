@@ -156,6 +156,27 @@ production without conditionals scattered through the request path.
 Errors follow the app convention: `{"error": "…"}` with 400 (bad payload),
 404 (unknown symbol), 500 (provider failure).
 
+#### `auth.py` — Kite Connect login (extracted from `auth.txt`)
+The crude snippet hardcoded `API_KEY`/`API_SECRET` in source and used a
+top-level `requests.post`.  The integrated version:
+
+* reads `KITE_API_KEY` / `KITE_API_SECRET` from a git-ignored `.env`
+  (`load_kite_credentials`; placeholders in committed `.env.sample`),
+* `KiteAuthClient.login_url` builds the browser login URL,
+* `exchange_request_token(request_token)` computes
+  `SHA256(api_key + request_token + api_secret)` and POSTs it to
+  `https://api.kite.trade/session/token` via **stdlib `urllib`** (the
+  transport is an injectable callable, so tests fake the wire with zero
+  network and zero `requests` dependency),
+* failures raise a typed `KiteAuthError` instead of printing and hoping,
+* `save_access_token()` writes `KITE_ACCESS_TOKEN=` back into `.env`
+  (replacing the commented placeholder), and
+* `main()` powers the `uv run analyzer-kite-login` entry point — the
+  interactive "log in once per day" helper.
+
+Secrets never reach git: `.env` and the credential-bearing `auth.txt` are
+both in `.gitignore`.
+
 ## 4. Design patterns used
 
 | Pattern | Where | Why |
