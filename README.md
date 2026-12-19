@@ -141,6 +141,5 @@ uv build                  # build a wheel/sdist into dist/
 
 Design rationale and patterns for the stocks package:
 [`docs/stock-analysis-design.md`](docs/stock-analysis-design.md).
-
-Setting up on **Windows**? Follow the step-by-step guide:
-[`docs/development-windows.md`](docs/development-windows.md).
+Another agent can pick up this project from a fresh clone using
+[`docs/session-handover.md`](docs/session-handover.md).
